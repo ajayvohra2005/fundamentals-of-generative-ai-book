@@ -1,5 +1,8 @@
 % --- Copyright Page Start ---
 \newpage
+% The group keeps \small and \parindent=0pt on this page only.
+% Without it they carry on into the rest of the book.
+\begingroup
 \thispagestyle{empty} % Removes page number and header
 \setlength{\parindent}{0pt} % Removes indentation for this page
 \small % Sets font size slightly smaller than main text
@@ -40,5 +43,7 @@ For permission requests or inquiries, please contact: \\
 \href{mailto:ajayvohra.author@gmail.com}{ajayvohra.author@gmail.com}
 
 \vspace{2em} % Bottom spacing
+\par
+\endgroup
 
 % --- Copyright Page End ---

@@ -21,6 +21,11 @@
 % Geometry settings for better margins
 \geometry{a4paper, margin=1in}
 
+% Let TeX add extra word spacing to a paragraph that would otherwise
+% run into the right margin (e.g. long identifiers like batch\_size).
+% Paragraphs that already fit are not affected.
+\setlength{\emergencystretch}{3em}
+
 % Code listing style
 \definecolor{codegreen}{rgb}{0,0.6,0}
 \definecolor{codegray}{rgb}{0.5,0.5,0.5}

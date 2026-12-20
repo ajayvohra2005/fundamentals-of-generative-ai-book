@@ -466,15 +466,16 @@ to a displacement $\Delta\mathbf{X}$ in ECEF obtained by applying
 $\mathbf{R}_{\text{ENU}}^T$ (the inverse rotation, since
 $\mathbf{R}_{\text{ENU}}$ is orthogonal):
 \[
-  \Delta\mathbf{X} = \mathbf{R}_{\text{ENU}}^T
+\begin{aligned}
+  \Delta\mathbf{X} &= \mathbf{R}_{\text{ENU}}^T
   \begin{bmatrix}50\\0\\3\end{bmatrix}
   =
   \begin{bmatrix}
     -0.04003\times50 + (-0.75148)\times0 + 0.65853\times3 \\
      0.99920\times50 + (-0.03011)\times0 + 0.02638\times3 \\
      0.00000\times50 +  0.65904\times0  + 0.75202\times3
-  \end{bmatrix}
-  \approx
+  \end{bmatrix} \\[4pt]
+  &\approx
   \begin{bmatrix}
     -2.01 + 0 + 1.98 \\
     49.96 + 0 + 0.08 \\
@@ -484,6 +485,7 @@ $\mathbf{R}_{\text{ENU}}$ is orthogonal):
   \begin{bmatrix}
     -0.03 \\ 50.04 \\ 2.26
   \end{bmatrix}\ \text{m}.
+\end{aligned}
 \]
 So the sign's ECEF position is approximately
 $\mathbf{X}_{\text{sign}} = \mathbf{X}_0 + \Delta\mathbf{X}
@@ -1208,7 +1210,7 @@ interlocking components:
             $(e, n)$ horizontal plane.
             \item Material properties are encoded via a semantic
             mapping $\mu: \mathcal{F} \to
-            \{\text{asphalt, concrete, gravel}\}$.
+            \{\text{asphalt}, \allowbreak\text{concrete}, \allowbreak\text{gravel}\}$.
             \item Potholes are identified as subsets of faces
             $\mathcal{F}_{pothole} \subset \mathcal{F}$ with high
             local variance in the surface normal $\mathbf{\hat{n}}_f$.
@@ -1506,10 +1508,12 @@ Section~\ref{sec:ecef}:
 \]
 Step 1: compute the Euclidean norm:
 \[
-  \|\mathbf{X}\| = \sqrt{4{,}200{,}952^2 + 168{,}601^2 + 4{,}779{,}888^2}
-               \approx \sqrt{1.764 \times 10^{13} + 2.842 \times 10^{10}
+\begin{aligned}
+  \|\mathbf{X}\| &= \sqrt{4{,}200{,}952^2 + 168{,}601^2 + 4{,}779{,}888^2} \\
+               &\approx \sqrt{1.764 \times 10^{13} + 2.842 \times 10^{10}
                + 2.285 \times 10^{13}}
                \approx 6{,}390{,}618\ \text{m},
+\end{aligned}
 \]
 consistent with the expected mean Earth radius of $\approx 6{,}371$
 km, offset slightly by the tower's latitude and altitude above the

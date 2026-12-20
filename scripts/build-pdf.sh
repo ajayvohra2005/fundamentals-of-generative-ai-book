@@ -28,11 +28,13 @@ full_build() {
     # Clean up any previous build artifacts
     rm -f *.aux *.log *.out *.toc *.pdf chapters/*.aux
 
-    echo "Running pdflatex (first pass)..."
-    pdflatex -interaction=nonstopmode book.tex
-
-    echo "Running pdflatex (second pass for references and TOC)..."
-    pdflatex -interaction=nonstopmode book.tex
+    # Three passes: pass 2 writes the table of contents, which adds
+    # pages and shifts every page number after it; pass 3 picks up the
+    # shifted numbers.
+    for pass in first second third; do
+        echo "Running pdflatex ($pass pass)..."
+        pdflatex -interaction=nonstopmode book.tex
+    done
 }
 
 chapter_build() {
@@ -57,7 +59,7 @@ chapter_build() {
     fi
 
     echo "Building only: $only"
-    for pass in first second; do
+    for pass in first second third; do
         echo "Running pdflatex ($pass pass)..."
         pdflatex -interaction=nonstopmode -jobname=book "\includeonly{$only}\input{book.tex}"
     done
