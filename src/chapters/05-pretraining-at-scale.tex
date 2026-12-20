@@ -1,0 +1,747 @@
+\chapter{Pretraining Models at Scale}
+\label{ch:pretraining}
+
+\section{Introduction}
+\label{sec:pretraining_intro}
+
+Training state-of-the-art generative AI models requires unprecedented
+computational resources. A single large language model may contain hundreds
+of billions of parameters and be trained on trillions of tokens, demanding
+thousands of accelerators running for weeks or months. No single device has
+sufficient memory to store such a model, let alone train it efficiently. This
+chapter explores the distributed training strategies that make training at
+this scale possible.
+
+The core challenge is straightforward: modern generative AI models are too
+large to fit on a single accelerator. A 70-billion parameter model requires
+approximately 280 GB of memory just to store its weights in full precision,
+far exceeding the capacity of any single device available today. Training
+multiplies this requirement further --- activations, gradients, and optimizer
+states can push memory needs four to sixteen times beyond the storage cost of
+the weights alone.
+
+The solution distributes the model, data, and computation across hundreds or
+thousands of devices working in concert. This distribution introduces its own
+challenges: how to partition the model and data, how to synchronize updates
+across devices, how to minimize communication overhead, and how to keep
+hardware utilization high. The strategies explored in this chapter --- data
+parallelism, model parallelism, and various hybrid approaches --- represent
+the current state of the art in distributed deep learning.
+
+It is worth noting at the outset that the concepts in this chapter are
+hardware-agnostic. Whether a training cluster is built from GPUs, TPUs, or
+other AI accelerators, the same fundamental principles govern how computation,
+memory, and communication are organized. Specific implementations and optimal
+configurations differ by hardware and software stack, but the conceptual
+framework is universal.
+
+\section{The Scaling Challenge}
+\label{sec:scaling_challenge}
+
+\subsection{Memory Requirements}
+\label{sec:memory_requirements}
+
+To understand the necessity of distributed training, we begin by quantifying
+the memory required to train a large model. Consider mixed-precision training
+with the Adam optimizer, the standard configuration for large-scale runs.
+
+\textbf{Model parameters.} Weights are stored in 16-bit floating point (FP16
+or BF16, 2 bytes per parameter) for the forward and backward passes.
+To maintain numerical stability during updates, a full-precision (FP32,
+4 bytes) master copy is kept alongside. The total cost per parameter for
+weights is therefore $2 + 4 = 6$ bytes.
+
+\textbf{Gradients.} Gradients are computed and stored in 16-bit format,
+adding $2$ bytes per parameter.
+
+\textbf{Optimizer states.} Adam stores two FP32 quantities per parameter ---
+first-moment (momentum) and second-moment (variance) estimates. These require
+$4 + 4 = 8$ bytes per parameter.
+
+The total memory per parameter during training is therefore:
+
+\begin{equation}
+\label{eq:training_memory}
+\text{Memory per parameter} = \underbrace{6}_{\text{weights}} +
+    \underbrace{2}_{\text{gradients}} +
+    \underbrace{8}_{\text{optimizer states}} = 16 \text{ bytes}
+\end{equation}
+
+For a model with $N$ parameters, total memory for model states is $16N$ bytes,
+before accounting for activations. For a 175-billion parameter model, this is
+$16 \times 175 \times 10^9 \approx 2.8$ TB of memory for model states alone.
+Activations add further overhead proportional to batch size, sequence length,
+and model depth.
+
+Figure~\ref{fig:memory_breakdown} shows this decomposition visually. The
+optimizer states account for half the memory budget, which motivates the
+memory optimizations discussed in Section~\ref{sec:memory_optimizations}.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.75\textwidth]{images/memory_breakdown.png}
+    \caption{Decomposition of the 16 bytes per parameter required for
+    mixed-precision training with Adam. Optimizer states account for 50\%
+    of the total; the FP32 master weights account for 25\%. Gradients and
+    FP16 working weights together make up the remaining 25\%.}
+    \label{fig:memory_breakdown}
+\end{figure}
+
+\subsection{Compute Requirements}
+\label{sec:compute_requirements}
+
+Training also demands enormous compute. The computational cost of training
+a transformer is approximately:
+
+\begin{equation}
+\label{eq:flops}
+\text{FLOPs} \approx 6N \times D
+\end{equation}
+
+where $N$ is the number of parameters and $D$ is the number of training
+tokens. The factor of 6 decomposes as approximately $2N$ FLOPs for the
+forward pass and $4N$ for the backward pass (since the backward pass must
+compute gradients with respect to both activations and parameters). This
+estimate was established empirically in scaling law
+research~\cite{kaplan2020scaling} and further validated in
+subsequent work~\cite{hoffmann2022training}.
+
+To put this in perspective: a 100-billion parameter model trained on one
+trillion tokens requires approximately $6 \times 10^{23}$ floating-point
+operations. On a single high-end accelerator capable of around one petaFLOP
+per second of sustained throughput, this would require on the order of
+seventeen years of continuous computation. Even a cluster of a thousand
+such devices would take six days per training run. Large-scale training is
+therefore not a luxury but a necessity.
+
+\subsection{Scaling Laws and Compute-Optimal Training}
+\label{sec:scaling_laws}
+
+An important insight that shapes how practitioners allocate their compute
+budget is the Chinchilla scaling law~\cite{hoffmann2022training}. Earlier
+work~\cite{kaplan2020scaling} suggested that for a fixed compute budget,
+one should prioritize larger models trained on fewer tokens. Hoffmann et al.\
+showed that this was incorrect: compute-optimal training requires roughly
+twenty training tokens per parameter. A model with $N$ parameters should
+be trained on approximately $20N$ tokens to make full use of the compute
+invested.
+
+This result has practical consequences for distributed training. It means
+that very large models must also be trained on very large datasets to justify
+their parameter count, and that under-training a large model is a waste of
+compute. The interaction between model size, dataset size, and compute budget
+is therefore a first-order design decision before any parallelization strategy
+is chosen.
+
+% ============================================================
+% PATCH: Chapter 5 replacement sections
+% Replaces \section{Collective Communication Operations}
+% through end of \section{Combining Parallelization Strategies}
+% ============================================================
+
+\section{Collective Communication Operations}
+\label{sec:collective_comm}
+
+Distributed training relies on collective communication primitives that
+coordinate information across devices. These operations are the building
+blocks from which all parallelization strategies are constructed. Before
+examining how each parallelization strategy works, it is worth understanding
+exactly what these primitives do, since they appear repeatedly throughout
+the chapter.
+
+\subsection{All-Reduce}
+\label{sec:all_reduce}
+
+All-Reduce combines values from all devices using a reduction operation ---
+typically summation --- and distributes the result back to every device.
+After an All-Reduce, every device holds the same reduced value.
+
+Figure~\ref{fig:all_reduce} illustrates this operation. In data parallelism,
+All-Reduce synchronizes gradients: each device computes gradients on its
+local mini-batch, All-Reduce sums them across devices, and every device then
+holds the globally summed gradient and divides by the number of devices to
+obtain the average. All devices then perform identical parameter updates,
+keeping all replicas synchronized.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.80\textwidth]{images/all_reduce.png}
+    \caption{All-Reduce with four devices. Before the operation, each device
+    holds a distinct value. After the operation, every device holds the sum
+    of all values. This is used in data parallelism to synchronize gradients
+    across all devices.}
+    \label{fig:all_reduce}
+\end{figure}
+
+\subsection{Reduce-Scatter}
+\label{sec:reduce_scatter}
+
+Reduce-Scatter performs a reduction but distributes different portions of the result to different devices. Each device starts with a full vector; after Reduce-Scatter, device $i$ holds only the $i$-th portion of the element-wise sum across all devices.
+
+Figure~\ref{fig:reduce_scatter} illustrates this. In FSDP, Reduce-Scatter
+is used after backpropagation: each device contributes its locally computed
+gradient vector, the operation sums them elementwise and partitions the
+result so that each device receives exactly the gradient shard corresponding
+to its parameter shard.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.80\textwidth]{images/reduce_scatter.png}
+    \caption{Reduce-Scatter with four devices. Each device begins with a
+    4-element vector. After the operation, each device holds one element ---
+    the sum of the corresponding elements across all devices. Used in FSDP
+    to distribute reduced gradients across devices.}
+    \label{fig:reduce_scatter}
+\end{figure}
+
+\subsection{All-Gather}
+\label{sec:all_gather}
+
+All-Gather is the complement of Reduce-Scatter. Each device holds one shard
+of a tensor; after All-Gather, every device holds the complete concatenated
+tensor.
+
+Figure~\ref{fig:all_gather} illustrates this. In FSDP, All-Gather
+reconstructs full parameter tensors from their shards before each forward
+or backward pass. The reconstructed parameters are discarded immediately
+after use --- each device retains only its own shard --- so that memory
+stays at $\frac{1}{n}$ of the full model between compute steps.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.80\textwidth]{images/all_gather.png}
+    \caption{All-Gather with four devices. Each device begins with one shard
+    of a distributed tensor. After the operation, every device holds the
+    complete concatenated tensor. Used in FSDP to reconstruct full parameters
+    from shards before forward and backward passes.}
+    \label{fig:all_gather}
+\end{figure}
+
+
+\subsection{Communication Costs}
+\label{sec:comm_costs}
+
+For $n$ devices and a tensor of total size $m$ elements, the per-device
+bandwidth required under a ring algorithm is approximately
+$\frac{m(n-1)}{n}$ for both Reduce-Scatter and All-Gather, and
+$\frac{2m(n-1)}{n}$ for All-Reduce (which decomposes into one Reduce-Scatter
+followed by one All-Gather). As $n$ grows large, all three approach $m$ per
+device: communication cost does not grow with the number of devices for
+a fixed tensor size. However, when tensor size itself scales with the model
+--- as it does in large language models --- communication can become the
+dominant cost, making the choice of parallelization strategy and network
+topology critical.
+
+% ============================================================
+% PATCH: ZeRO section — restore memory arithmetic examples
+% ============================================================
+
+\section{Zero Redundancy Optimizer}
+\label{sec:zero}
+
+The Zero Redundancy Optimizer (ZeRO)~\cite{rajbhandari2020zero} eliminates
+memory redundancy in data parallelism while maintaining its computational
+efficiency. The central insight is that devices do not need to hold redundant
+copies of every training state: each device needs the full parameters during
+forward and backward passes, but optimizer states and gradients are only
+needed locally during the update step. ZeRO exploits this by partitioning
+states across devices and reconstructing them on demand.
+
+\subsection{ZeRO Stages}
+\label{sec:zero_stages}
+
+ZeRO proceeds in three stages of increasing aggressiveness, each eliminating
+a different source of redundancy. Figure~\ref{fig:zero_stages} summarizes
+the memory per device at each stage and Figure~\ref{fig:zero_memory} shows
+the reduction for a concrete example.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.85\textwidth]{images/zero_stages.png}
+    \caption{Per-device memory under DDP and each ZeRO stage for a 175B
+    parameter model on 1000 devices. Each bar is decomposed into parameter,
+    gradient, and optimizer state contributions. ZeRO Stage 3 reduces
+    per-device memory from 2.8 TB to 2.8 GB --- a factor of 1000.}
+    \label{fig:zero_stages}
+\end{figure}
+
+\textbf{Stage 1 --- Optimizer State Partitioning.} Optimizer states (8 bytes
+per parameter in Adam) are partitioned equally across all $n$ devices. Each
+device stores only $\frac{1}{n}$ of the optimizer states while keeping full
+copies of parameters (6 bytes) and gradients (2 bytes). Memory per device
+becomes:
+
+\begin{equation}
+\label{eq:zero1}
+\text{ZeRO-1 memory} = 6N + 2N + \frac{8N}{n} = 8N + \frac{8N}{n}
+\end{equation}
+
+For $n = 1000$ devices this is effectively $8N$ bytes per device --- a $2\times$
+reduction from the $16N$ baseline --- with minimal additional communication:
+each device simply updates its optimizer state shard after the standard
+All-Reduce.
+
+\textbf{Stage 2 --- Gradient Partitioning.} Additionally, gradients (2 bytes
+per parameter) are partitioned. A Reduce-Scatter replaces the All-Reduce for
+gradients, so each device accumulates only its assigned gradient shard.
+Memory per device becomes:
+
+\begin{equation}
+\label{eq:zero2}
+\text{ZeRO-2 memory} = 6N + \frac{2N}{n} + \frac{8N}{n} = 6N + \frac{10N}{n}
+\end{equation}
+
+For $n = 1000$ this is effectively $6N$ bytes per device --- a $2.67\times$
+reduction from the baseline.
+
+\textbf{Stage 3 --- Parameter Partitioning.} Additionally, parameters are
+partitioned. Each device stores only $\frac{1}{n}$ of the parameters,
+gradients, and optimizer states. Memory per device becomes:
+
+\begin{equation}
+\label{eq:zero3}
+\text{ZeRO-3 memory} = \frac{6N}{n} + \frac{2N}{n} + \frac{8N}{n}
+    = \frac{16N}{n}
+\end{equation}
+
+This is a factor-of-$n$ reduction from DDP. For a 175-billion parameter
+model ($N = 175 \times 10^9$) on $n = 1000$ devices:
+
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.85\textwidth]{images/zero_memory.png}
+    \caption{Per-device memory under DDP and each ZeRO stage for a 175B
+    parameter model on 1000 devices. Each bar is decomposed into parameter,
+    gradient, and optimizer state contributions. ZeRO Stage 3 reduces
+    per-device memory from 2.8 TB to 2.8 GB --- a factor of 1000.}
+    \label{fig:zero_memory}
+\end{figure}
+
+
+\subsection{Fully Sharded Data Parallel}
+\label{sec:fsdp}
+
+Fully Sharded Data Parallel (FSDP)~\cite{zhao2023pytorch} implements ZeRO
+Stage 3 with a layer-by-layer protocol designed to minimize peak memory.
+Figure~\ref{fig:fsdp_protocol} shows the sequence of operations for a
+two-layer model on four devices.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.90\textwidth]{images/fsdp_protocol.png}
+    \caption{FSDP forward and backward pass protocol for a two-layer model
+    on four devices. Each device holds only its parameter shard between
+    compute steps. Parameters are reconstructed via All-Gather immediately
+    before each layer computation and discarded immediately after. Gradients
+    are distributed via Reduce-Scatter after each backward step.}
+    \label{fig:fsdp_protocol}
+\end{figure}
+
+The forward pass for each layer $\ell$ proceeds as follows:
+
+\begin{enumerate}
+\item \textbf{All-Gather}: Collect the sharded parameters for layer $\ell$
+    from all devices, reconstructing the full layer weights on every device.
+\item \textbf{Compute}: Perform the forward pass through layer $\ell$ using
+    the reconstructed weights.
+\item \textbf{Discard}: Free the gathered parameters for layer $\ell$; each
+    device retains only its own shard.
+\item Advance to layer $\ell + 1$ and repeat.
+\end{enumerate}
+
+The backward pass mirrors this in reverse for each layer $\ell$:
+
+\begin{enumerate}
+\item \textbf{All-Gather}: Reconstruct the full parameters for layer $\ell$.
+\item \textbf{Compute}: Perform the backward pass through layer $\ell$,
+    computing gradients with respect to parameters and inputs.
+\item \textbf{Reduce-Scatter}: Sum gradients across devices and distribute
+    shards so each device accumulates only the gradient shard corresponding
+    to its parameter shard.
+\item \textbf{Update}: Each device updates its parameter shard using its
+    gradient shard and optimizer state shard. No further communication is
+    required for this step.
+\item \textbf{Discard}: Free the gathered parameters for layer $\ell$.
+\item Advance to layer $\ell - 1$ and repeat.
+\end{enumerate}
+
+At any point outside the brief All-Gather window, each device holds only
+$\frac{16N}{n}$ bytes of model state. The temporary full-layer parameters
+during a forward or backward step cover only one layer at a time, which is
+much smaller than the full model. For a model with $L$ layers, FSDP performs
+$2L$ All-Gather operations and $L$ Reduce-Scatter operations per training
+step, compared to a single All-Reduce in DDP. This increased communication
+cost is the price of the factor-of-$n$ memory reduction.
+
+\section{Model Parallelism}
+\label{sec:model_parallelism}
+ 
+Data parallelism, even with full sharding, still requires each device to
+compute full forward and backward passes through the model. When individual
+layers are too large for a single device, or when the communication overhead
+of FSDP becomes prohibitive, we must partition the model itself. Model
+parallelism splits the model across devices so that each device is
+responsible for only a portion of the computation.
+ 
+\subsection{Tensor Parallelism}
+\label{sec:tensor_parallelism}
+ 
+Tensor parallelism splits individual layers across devices, partitioning
+the weight matrices themselves. Consider the MLP layer with input
+$\mathbf{X} \in \mathbb{R}^{b \times h}$ and weight matrix
+$\mathbf{W}^1 \in \mathbb{R}^{h \times 4h}$:
+ 
+\begin{equation}
+\label{eq:mlp_layer}
+\mathbf{Y} = \text{GeLU}(\mathbf{X}\mathbf{W}^1)
+\end{equation}
+ 
+With 2-way tensor parallelism, we partition $\mathbf{W}^1$ column-wise:
+ 
+\begin{equation}
+\label{eq:tp_split}
+\mathbf{W}^1 = [\mathbf{W}^1_A \mid \mathbf{W}^1_B]
+\end{equation}
+ 
+Each device independently computes its half of the output --- Device 1
+computes $\mathbf{Y}_A = \text{GeLU}(\mathbf{X}\mathbf{W}^1_A)$ and Device 2
+computes $\mathbf{Y}_B = \text{GeLU}(\mathbf{X}\mathbf{W}^1_B)$ --- and an
+All-Reduce then combines contributions for the subsequent layer
+(Figure~\ref{fig:tp_mlp_layer}). Both devices must hold the full input
+$\mathbf{X}$, which is broadcast or already replicated.
+ 
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/tp_mlp_layer.png}
+    \caption{Tensor parallelism for an MLP layer. The weight matrix is
+    partitioned column-wise across two devices. Each device computes its
+    portion of the output independently. An All-Reduce synchronizes the
+    results before the next layer.}
+    \label{fig:tp_mlp_layer}
+\end{figure}
+ 
+Multi-head attention is particularly amenable to tensor parallelism because
+attention heads are independent by construction. With $H$ heads and $d$
+devices, each device computes $H/d$ heads in full:
+ 
+\begin{equation}
+\label{eq:tp_attention}
+\text{head}_{i,j} = \text{Attention}(\mathbf{Q}_{i,j},\, \mathbf{K}_{i,j},\,
+\mathbf{V}_{i,j}), \quad j = 1, \ldots, H/d
+\end{equation}
+ 
+The outputs are concatenated via All-Reduce before the output projection
+(Figure~\ref{fig:tp_attn_layer}).
+ 
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/tp_attn_layer.png}
+    \caption{Tensor parallelism for multi-head attention. Each device
+    computes a disjoint subset of attention heads. An All-Reduce combines
+    the outputs before the projection layer.}
+    \label{fig:tp_attn_layer}
+\end{figure}
+ 
+Tensor parallelism requires one All-Reduce per layer per forward pass and per
+backward pass, meaning it generates frequent fine-grained communication.
+It is therefore practical only when devices are connected by very high
+bandwidth interconnects --- typically within a single physical node. Across
+nodes, the latency and bandwidth constraints make tensor parallelism
+prohibitively expensive.
+ 
+\subsection{Pipeline Parallelism}
+\label{sec:pipeline_parallelism}
+ 
+Pipeline parallelism partitions the model layer-wise across devices: different
+devices hold different layers, and activations flow sequentially from one
+device to the next (Figure~\ref{fig:pp}). With a 12-layer model and 3 devices,
+Device 1 holds layers 1--4, Device 2 holds layers 5--8, and Device 3 holds
+layers 9--12.
+ 
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/pp.png}
+    \caption{Pipeline parallelism assigns different layers to different
+    devices. Activations flow left to right during the forward pass;
+    gradients flow right to left during the backward pass.}
+    \label{fig:pp}
+\end{figure}
+ 
+The fundamental problem with naive pipelining is the \emph{pipeline bubble}:
+while Device 1 is processing a batch, Devices 2 and 3 are idle waiting for
+activations. Only one device is active at a time, which wastes most of the
+cluster.
+ 
+The solution is micro-batching: split each mini-batch into $m$ micro-batches
+and feed them through the pipeline in sequence. While Device 2 is processing
+micro-batch 1, Device 1 is already working on micro-batch 2. This overlaps
+computation across stages and dramatically reduces idle time. The remaining
+bubble fraction --- the fraction of time each device spends idle despite
+micro-batching --- is approximately:
+ 
+\begin{equation}
+\label{eq:bubble}
+\text{Bubble fraction} \approx \frac{p - 1}{m}
+\end{equation}
+ 
+where $p$ is the number of pipeline stages and $m$ is the number of
+micro-batches. With $p = 4$ stages and $m = 32$ micro-batches, the bubble
+fraction is under 10\%. The cost is increased memory for storing activations
+across micro-batches and the complexity of scheduling forward and backward
+passes across stages.
+ 
+Unlike tensor parallelism, pipeline parallelism requires only point-to-point
+communication between adjacent pipeline stages --- passing activations
+forward and gradients backward --- and is tolerant of moderate inter-node
+bandwidth. It is therefore the preferred strategy for parallelism that
+crosses node boundaries.
+ 
+\subsection{Sequence Parallelism}
+\label{sec:sequence_parallelism}
+ 
+Sequence parallelism partitions the sequence dimension across devices
+(Figure~\ref{fig:sp}). For a sequence of length $s$ with $d$ devices,
+Device $k$ processes tokens $\frac{(k-1)s}{d} + 1$ through $\frac{ks}{d}$.
+This reduces activation memory proportionally to $d$, which is valuable
+for long-context models where activation memory can exceed parameter memory.
+ 
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/sp.png}
+    \caption{Sequence parallelism for an MLP layer. The sequence dimension
+    is partitioned across devices, with each device processing a contiguous
+    slice of the token sequence.}
+    \label{fig:sp}
+\end{figure}
+ 
+Operations that are purely position-wise (such as the MLP and layer
+normalization) require no communication under sequence parallelism. Operations
+that require information across positions --- most importantly, full attention
+--- require All-Gather and Reduce-Scatter operations to exchange key and value
+representations. Sequence parallelism is therefore most naturally combined
+with architectures or attention patterns that limit cross-sequence
+dependencies, such as sliding-window attention or ring attention.
+
+% ============================================================
+% PATCH: 3D Parallelism section — restore worked arithmetic
+% ============================================================
+
+\section{Combining Parallelization Strategies}
+\label{sec:3d_parallelism}
+
+No single parallelization strategy suffices for frontier model training.
+Tensor parallelism is limited to high-bandwidth within-node communication.
+Pipeline parallelism introduces bubbles. FSDP increases communication volume.
+Each strategy makes a different trade-off between memory, communication, and
+compute efficiency. The standard solution is to combine them in a hierarchy
+that matches the communication characteristics of each strategy to the
+network topology of the cluster.
+
+A typical configuration uses three levels of parallelism simultaneously,
+often called 3D parallelism (Figure~\ref{fig:3d_parallelism}):
+
+\textbf{Tensor parallelism within each node.} High-bandwidth intra-node
+interconnects support the fine-grained, frequent All-Reduce operations that
+tensor parallelism requires. A degree of 8 is common for an 8-device node.
+
+\textbf{Pipeline parallelism across nodes.} Point-to-point activation
+passing between pipeline stages requires only moderate bandwidth and
+tolerates higher latency, making it well matched to inter-node network links.
+A degree of 4 to 8 pipeline stages is typical.
+
+\textbf{Data parallelism (FSDP) across pipeline replicas.} Multiple copies
+of the full pipeline run in parallel on different data shards. Each replica
+communicates gradients via Reduce-Scatter and parameters via All-Gather.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.85\textwidth]{images/3d_parallelism.png}
+    \caption{3D parallelism organizes devices into a three-dimensional
+    hierarchy. Tensor parallelism groups devices within each node (inner
+    dimension). Pipeline parallelism chains nodes sequentially (depth
+    dimension). Data parallelism replicates the full pipeline across
+    independent data shards (outer dimension).}
+    \label{fig:3d_parallelism}
+\end{figure}
+
+\textbf{Worked example.} Consider training a 175-billion parameter model on
+1024 devices. Figure~\ref{fig:3d_example} traces the parameter reduction
+at each level of the hierarchy.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.85\textwidth]{images/3d_example.png}
+    \caption{Step-by-step parameter reduction through 3D parallelism for a
+    175B parameter model on 1024 devices. Each level of the hierarchy reduces
+    the parameters each device must work with, from the full 175B at the
+    start to approximately 170M stored per device at the end.}
+    \label{fig:3d_example}
+\end{figure}
+
+We begin with the full 175-billion parameter model. Applying 8-way tensor
+parallelism within each node reduces the parameter footprint per device to
+$\frac{175\text{B}}{8} \approx 22\text{B}$ parameters. Applying 4-way
+pipeline parallelism distributes layers across 4 nodes so each pipeline
+stage holds $\frac{22\text{B}}{4} \approx 5.5\text{B}$ parameters.
+Finally, 32-way FSDP shards those parameters across 32 data-parallel
+replicas, so each device stores only $\frac{5.5\text{B}}{32} \approx 170\text{M}$
+parameters at any given time. The total device count is
+$8 \times 4 \times 32 = 1024$, and a 175-billion parameter model that
+required 2.8 TB of model-state memory is now tractable on devices with
+tens of gigabytes of memory each.
+
+The configuration must be tuned jointly: tensor parallelism degree is
+constrained by intra-node bandwidth; pipeline parallelism degree is
+constrained by inter-node bandwidth and the acceptable bubble fraction (Equation~\ref{eq:bubble}.
+
+\section{Memory Optimizations}
+\label{sec:memory_optimizations}
+
+Parallelization strategies reduce memory by distributing the model across
+devices. A complementary set of techniques reduces the memory each device
+needs in the first place.
+
+\subsection{Mixed Precision and Numerical Formats}
+\label{sec:mixed_precision}
+
+Mixed-precision training uses lower-precision formats for computationally
+intensive operations while retaining full precision where numerical stability
+requires it. The standard configuration keeps forward and backward pass
+computations in 16-bit format while maintaining FP32 master weights and
+performing optimizer updates in FP32.
+
+Two 16-bit formats are in common use. FP16 offers higher mantissa precision
+but a narrow dynamic range, making it susceptible to overflow and underflow
+in deep networks. BF16 shares the same 8-bit exponent as FP32, giving it
+the same dynamic range and making it more robust for training; it has become
+the default for large-scale runs. More recently, 8-bit floating-point (FP8)
+formats have entered production use, halving the memory footprint and
+doubling the theoretical throughput of FP16/BF16 for covered operations.
+FP8 comes in two variants suited to different roles: E4M3 (4 exponent bits,
+3 mantissa bits) is used for weights and activations, where dynamic range
+matters less; E5M2 (5 exponent bits, 2 mantissa bits) is used for gradients,
+which span a wider dynamic range. FP8 training requires per-tensor scaling to
+compensate for the narrow representable range, adding implementation
+complexity, but the memory and throughput gains are substantial enough that
+frontier training runs increasingly use it for the bulk of computation.
+
+The general principle is the same across all these formats: match precision
+to the numerical sensitivity of each operation. Optimizer states require
+FP32 because small weight updates would be lost in lower precision. Matrix
+multiplications in the forward pass tolerate FP16 or BF16 without
+measurable loss in model quality. The most compute-intensive operations are
+therefore performed in the lowest precision that maintains training stability.
+
+\subsection{Gradient Checkpointing}
+\label{sec:gradient_checkpointing}
+
+During a standard forward pass, all intermediate activations are stored for
+use in the backward pass. For a model with $L$ layers, this requires $O(L)$
+activation memory, which can be larger than the parameter memory for large
+batch sizes or long sequences.
+
+Gradient checkpointing trades compute for memory by storing activations only
+at selected \emph{checkpoint} boundaries rather than after every layer.
+During the backward pass, intermediate activations between checkpoints are
+recomputed from the nearest stored checkpoint rather than retrieved from
+memory. Checkpointing every $k$ layers reduces activation memory from $O(L)$
+to $O(L/k)$ at the cost of one additional forward pass per checkpoint
+interval, typically adding around 30\% to total compute. In practice,
+checkpointing every 3--5 layers reduces activation memory by 3--5$\times$
+with acceptable overhead, and for very long sequences it is often the
+difference between a batch fitting in memory or not.
+
+\subsection{Gradient Clipping}
+\label{sec:gradient_clipping}
+
+Large-scale training is susceptible to gradient explosions --- occasional
+abnormally large gradient updates that destabilize training and can be
+difficult to recover from. Gradient clipping addresses this by rescaling
+the gradient vector when its norm exceeds a threshold $\tau$:
+
+\begin{equation}
+\label{eq:grad_clip}
+g \leftarrow g \cdot \min\!\left(1,\, \frac{\tau}{\|g\|}\right)
+\end{equation}
+
+This preserves the direction of the gradient while bounding its magnitude.
+Values of $\tau$ between 0.5 and 1.0 are typical for large transformer
+training. Gradient clipping is applied after gradient synchronization across
+devices, so it operates on the globally averaged gradient rather than local
+per-device gradients.
+
+\section{Practical Considerations}
+\label{sec:practical}
+
+\subsection{Choosing a Parallelization Strategy}
+\label{sec:choosing_parallelism}
+
+The choice of parallelization strategy depends primarily on model size and
+available hardware. For models below roughly 10 billion parameters, DDP or
+FSDP alone is typically sufficient: the model fits within the combined memory
+of a modest cluster, and the simplicity of pure data parallelism is a
+significant advantage. Mixed precision and gradient checkpointing should be
+enabled regardless.
+
+For models in the 10--100 billion parameter range, FSDP handles memory
+reduction and tensor parallelism within nodes can provide additional capacity
+if needed. The communication overhead of FSDP becomes significant at this
+scale, so overlapping All-Gather operations with computation (prefetching
+the next layer's parameters during the current layer's computation) becomes
+important for efficiency.
+
+For frontier models above 100 billion parameters, full 3D parallelism is
+generally necessary. The configuration must be tuned jointly: tensor
+parallelism degree is constrained by intra-node bandwidth; pipeline parallelism
+degree is constrained by inter-node bandwidth and the acceptable bubble
+fraction; data parallelism degree fills the remaining devices. Careful
+load balancing across pipeline stages --- ensuring each stage has roughly
+equal computational cost --- is critical for avoiding stragglers.
+
+\subsection{Training Efficiency}
+\label{sec:mfu}
+
+The standard metric for large-scale training efficiency is Model FLOPs
+Utilization (MFU): the fraction of the hardware's theoretical peak
+throughput actually used for model computation, excluding recomputation
+overhead:
+
+\begin{equation}
+\label{eq:mfu}
+\text{MFU} = \frac{\text{Observed FLOPs/sec}}{\text{Peak FLOPs/sec}}
+\end{equation}
+
+Well-optimized large-scale training typically achieves 40--60\%
+MFU~\cite{chowdhery2023palm}. The gap from 100\% reflects communication
+overhead, pipeline bubbles, memory bandwidth constraints, and load imbalance.
+Improving MFU by a few percentage points on a large cluster translates
+directly to reduced training time and cost, making it a key optimization
+target.
+
+\section{Conclusion}
+\label{sec:pretraining_conclusion}
+
+This chapter has developed the engineering foundations that make large-scale
+generative AI training possible. The central tension throughout is between
+memory and communication: every technique that reduces memory per device ---
+FSDP, tensor parallelism, mixed precision, gradient checkpointing --- does
+so either by distributing data across devices, which increases communication,
+or by recomputing rather than storing, which increases compute. There is no
+free lunch, and the right configuration is always a trade-off calibrated
+to the specific cluster topology, model architecture, and time budget.
+
+Three principles organize the choices. First, match parallelism granularity
+to interconnect bandwidth: fine-grained tensor parallelism belongs within
+high-bandwidth nodes, coarser pipeline parallelism belongs across nodes.
+Second, eliminate redundancy before adding complexity: ZeRO/FSDP should
+be the baseline before introducing model parallelism. Third, use the lowest
+precision that maintains training stability: the transition from FP32 to
+BF16 to FP8 follows the same logic at each step.
+
+Chapter~6 builds on these foundations by examining what happens after
+pretraining: how models are fine-tuned on specific tasks, aligned with
+human preferences, and adapted to deployment constraints that are the
+inverse of the training-time concerns developed here --- where the challenge
+shifts from fitting the model in a cluster to fitting it on a single
+inference device.

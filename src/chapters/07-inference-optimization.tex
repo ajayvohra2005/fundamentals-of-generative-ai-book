@@ -1,0 +1,790 @@
+\chapter{Optimizing Generative AI Inference}
+\label{ch:inference}
+
+\section{Introduction}
+\label{sec:inference_intro}
+
+Training a large language model is an expensive, one-time event. Inference
+--- the process of actually using the trained model to generate text ---
+happens billions of times. A single production system might serve millions
+of user requests per day, processing hundreds of billions of tokens monthly.
+At that scale, even small improvements in efficiency translate directly into
+cost savings and better user experience, and the difference between a
+well-optimized and a poorly-optimized inference system can be an order of
+magnitude in both cost and latency.
+
+Inference optimization is organized around a fundamental distinction that
+does not exist in training: the split between the \emph{prefill phase} and
+the \emph{decode phase}. During prefill, the model processes the entire
+input prompt in a single parallel forward pass --- this phase is
+compute-bound, similar in character to a training step. During decode, the
+model generates one token at a time, each step conditioned on all previous
+tokens --- this phase is memory-bandwidth-bound, because the bottleneck is
+reading model weights and cached key-value states from memory rather than
+performing arithmetic. Almost every optimization technique in this chapter
+is a direct response to one of these two phases: speeding up prefill,
+making decode less memory-bound, or managing the interaction between them
+when multiple requests are served simultaneously.
+
+Modern inference systems are organized into three tiers. A frontend server
+handles incoming requests, performs tokenization and prompt formatting, and
+streams tokens back to clients. An inference engine manages request
+scheduling, batching, memory allocation, and multi-device coordination. The
+model layer performs the actual forward pass computation on hardware
+accelerators. This chapter focuses on the algorithmic and systems techniques
+that make the inference engine and model layer efficient.
+
+Performance is measured along four axes that frequently trade off against
+each other. \emph{Time to first token} (TTFT) is the latency from receiving
+a request to producing the first output token --- it reflects prefill
+performance and matters most for interactive applications. \emph{Inter-token
+latency} (ITL) is the time between successive generated tokens and determines
+the streaming speed perceived by the user. \emph{Throughput} is the number
+of requests or tokens served per second across all concurrent users ---
+maximizing throughput reduces per-request cost. \emph{Token efficiency}
+measures tokens generated per unit of compute cost and drives economic
+viability. Optimizing for one of these often harms another, and the right
+balance depends on the application.
+
+\section{Tensor Parallelism for Inference}
+\label{sec:tp_inference}
+
+Tensor parallelism for inference follows the same principles developed in
+Chapter~\ref{ch:pretraining}: attention heads are distributed across
+devices, MLP weight matrices are partitioned column- and row-wise, and
+All-Reduce operations synchronize results after each layer. The reader
+is referred to Section~\ref{sec:tensor_parallelism} for the mathematical
+treatment.
+
+The inference-specific motivation differs from the training motivation.
+In training, tensor parallelism is primarily about fitting models that
+exceed single-device memory. In inference, it additionally reduces latency
+by parallelizing the matrix multiplications within a single forward pass.
+This matters especially in the decode phase, where each step generates
+only one token and the model is underutilizing the available compute ---
+splitting the computation across more devices reduces the time per step even
+when a single device could fit the model.
+
+The practical constraint is communication overhead. Tensor parallelism
+requires an All-Reduce after each layer, and the latency of this
+communication is determined by the bandwidth of the interconnect between
+devices. For this reason, tensor parallelism for inference is almost always
+confined within a single physical node, where high-bandwidth device
+interconnects make the All-Reduce fast. Across nodes, communication latency
+would dominate and negate the parallelism benefit.
+
+\section{Mixture of Experts}
+\label{sec:moe_inference}
+
+Mixture of Experts (MoE) replaces the dense MLP in each transformer layer
+with a collection of $E$ expert MLPs and a learned router that selects
+which experts process each token (Figure~\ref{fig:moe}). The router computes
+a score for each expert:
+
+\begin{equation}
+\label{eq:moe_router}
+\mathbf{g} = \text{Softmax}(\mathbf{x} \mathbf{W}_g)
+\end{equation}
+
+The top-$k$ experts are selected and the output is a weighted combination:
+
+\begin{equation}
+\label{eq:moe_output}
+\mathbf{y} = \sum_{i \in \text{Top-}k(\mathbf{g})} g_i \cdot \text{Expert}_i(\mathbf{x})
+\end{equation}
+
+With $k = 2$ and $E = 8$ experts, only two experts are active per token
+regardless of the total number of parameters. This is the key property:
+MoE increases model capacity --- and therefore model quality --- without
+a proportional increase in compute per token. A model with eight experts
+each the size of a standard MLP has eight times the parameters of a dense
+model but activates only two experts per token, keeping the compute cost
+close to that of a two-expert model.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/moe.png}
+    \caption{Mixture of Experts replaces the dense MLP with a set of expert
+    networks and a router that selects which experts process each token.
+    Only $k$ of the $E$ experts are active per token, providing increased
+    model capacity with controlled compute cost.}
+    \label{fig:moe}
+\end{figure}
+
+The inference implications are significant. An MoE model with many experts
+can match the quality of a much larger dense model while requiring far less
+compute per token, improving both latency and throughput. The challenge is
+that experts may reside on different devices in a distributed system, and
+routing tokens to the appropriate device introduces communication overhead.
+Load balancing is also non-trivial: if the router consistently sends most
+tokens to the same few experts, those devices become bottlenecks while
+others sit idle. Auxiliary losses during training encourage even expert
+utilization, but managing this at inference time requires careful scheduling.
+
+\section{Flash Attention}
+\label{sec:flash_attention}
+
+\subsection{The Memory Bottleneck}
+\label{sec:attention_bottleneck}
+
+Standard attention computation is memory-bound rather than compute-bound.
+The arithmetic operations themselves are fast; the bottleneck is reading
+and writing intermediate results to high-bandwidth memory (HBM).
+
+\begin{algorithm}[H]
+\caption{Standard Self-Attention (Memory Bound)}
+\label{alg:standard_attention}
+\begin{algorithmic}[1]
+\Require Query $\mathbf{Q}$, Key $\mathbf{K}$, Value $\mathbf{V} \in
+    \mathbb{R}^{N \times d}$ in HBM
+\State Load $\mathbf{Q}, \mathbf{K}$ from HBM
+\State Compute $\mathbf{S} \leftarrow \mathbf{Q}\mathbf{K}^\top$
+\State Write $\mathbf{S} \in \mathbb{R}^{N \times N}$ to HBM
+    \Comment{$O(N^2)$ write}
+\State Read $\mathbf{S}$ from HBM
+\State Compute $\mathbf{P} \leftarrow \text{softmax}(\mathbf{S})$
+\State Write $\mathbf{P} \in \mathbb{R}^{N \times N}$ to HBM
+    \Comment{$O(N^2)$ write}
+\State Read $\mathbf{P}, \mathbf{V}$ from HBM
+\State Compute $\mathbf{O} \leftarrow \mathbf{P}\mathbf{V}$
+\State Write $\mathbf{O} \in \mathbb{R}^{N \times d}$ to HBM
+\State \Return $\mathbf{O}$
+\end{algorithmic}
+\end{algorithm}
+
+For sequence length $N = 2048$ and head dimension $d = 64$, the score
+matrix $\mathbf{S}$ and probability matrix $\mathbf{P}$ each require
+approximately 16 MB per attention head. For a large model with many heads,
+the total HBM traffic per layer reaches several gigabytes --- a severe
+bottleneck that dominates wall-clock time.
+
+\subsection{Flash Attention Algorithm}
+\label{sec:flash_attention_algo}
+
+Flash Attention~\cite{dao2022flashattention} eliminates the $O(N^2)$ HBM
+reads and writes by reorganizing the computation into tiles that fit in
+the fast on-chip SRAM, fusing the softmax and matrix multiplication without
+ever materializing the full $\mathbf{S}$ or $\mathbf{P}$ matrices in HBM.
+
+The key algorithmic challenge is that standard softmax requires seeing an
+entire row to compute the normalizer. Flash Attention solves this with an
+\emph{online softmax} update: as each new block of keys is processed, the
+running maximum $m$ and running sum $\ell$ are updated and previous partial
+outputs are rescaled by the correction factor $\exp(m_\text{old} -
+m_\text{new})$. This ensures the final result is numerically identical to
+standard softmax despite never holding the full row in memory.
+
+Block sizes are determined by the available SRAM capacity $M$:
+
+\begin{equation}
+\label{eq:flash_blocks}
+B_c = \left\lceil \frac{M}{4d} \right\rceil, \quad
+B_r = \min\!\left(\left\lceil \frac{M}{4d} \right\rceil,\, d\right)
+\end{equation}
+
+\begin{algorithm}[H]
+\caption{Flash Attention (Tiled and Memory-Efficient)}
+\label{alg:flash_attention}
+\begin{algorithmic}[1]
+\Require $\mathbf{Q}, \mathbf{K}, \mathbf{V} \in \mathbb{R}^{N \times d}$
+    in HBM; SRAM size $M$
+\State Set block sizes $B_c, B_r$ per Equation~\ref{eq:flash_blocks};
+    $T_c \leftarrow \lceil N/B_c \rceil$, $T_r \leftarrow \lceil N/B_r \rceil$
+\State Initialize $\mathbf{O} \in \mathbb{R}^{N \times d}$ to $\mathbf{0}$,
+    $\ell \in \mathbb{R}^N$ to $0$, $m \in \mathbb{R}^N$ to $-\infty$
+\For{$j = 1$ to $T_c$}
+    \State Load $\mathbf{K}_j, \mathbf{V}_j$ from HBM $\to$ SRAM
+    \For{$i = 1$ to $T_r$}
+        \State Load $\mathbf{Q}_i, \mathbf{O}_i, \ell_i, m_i$ from HBM
+            $\to$ SRAM
+        \State $\mathbf{S}_{ij} \leftarrow \mathbf{Q}_i \mathbf{K}_j^\top$;
+            $\tilde{m}_{ij} \leftarrow \text{rowmax}(\mathbf{S}_{ij})$
+        \State $\tilde{\mathbf{P}}_{ij} \leftarrow
+            \exp(\mathbf{S}_{ij} - \tilde{m}_{ij})$;
+            $\tilde{\ell}_{ij} \leftarrow \text{rowsum}(\tilde{\mathbf{P}}_{ij})$
+        \State $m_i^{\text{new}} \leftarrow \max(m_i, \tilde{m}_{ij})$
+        \State $\ell_i^{\text{new}} \leftarrow
+            \exp(m_i - m_i^{\text{new}}) \ell_i +
+            \exp(\tilde{m}_{ij} - m_i^{\text{new}}) \tilde{\ell}_{ij}$
+        \State $\mathbf{O}_i \leftarrow
+            (\ell_i^{\text{new}})^{-1}\!\left[
+            \ell_i \exp(m_i - m_i^{\text{new}}) \mathbf{O}_i +
+            \exp(\tilde{m}_{ij} - m_i^{\text{new}})
+            \tilde{\mathbf{P}}_{ij} \mathbf{V}_j \right]$
+        \State Write $\mathbf{O}_i, \ell_i^{\text{new}}, m_i^{\text{new}}$
+            to HBM
+    \EndFor
+\EndFor
+\State \Return $\mathbf{O}$
+\end{algorithmic}
+\end{algorithm}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/flash_attn.png}
+    \caption{Flash Attention tiles the query, key, and value matrices into
+    blocks that fit in fast on-chip SRAM. The softmax and matrix
+    multiplication are fused within each tile, avoiding the $O(N^2)$ HBM
+    reads and writes that bottleneck standard attention.}
+    \label{fig:flash_attn}
+\end{figure}
+
+\textbf{Tiling in practice.} Table~\ref{tab:flash_tiling} shows concrete
+block sizes for a representative configuration with sequence length
+$N = 2048$, head dimension $d = 64$, and 128 KB of SRAM.
+
+\begin{table}[htbp]
+\centering
+\caption{Flash Attention tiling parameters ($N=2048$, $d=64$, $M=128$ KB).}
+\label{tab:flash_tiling}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lcc}
+\hline
+\textbf{Parameter} & \textbf{Value} & \textbf{Derivation} \\
+\hline
+Column block size $B_c$ & 512 & $\lceil 131072 / (4 \times 64) \rceil$ \\
+Row block size $B_r$ & 64 & $\min(512, 64)$ \\
+KV splits $T_c$ & 4 & $\lceil 2048 / 512 \rceil$ \\
+Query splits $T_r$ & 32 & $\lceil 2048 / 64 \rceil$ \\
+Total block operations & 128 & $T_r \times T_c$ \\
+\hline
+\end{tabular}
+\end{table}
+
+The $2048 \times 2048$ attention matrix is never formed; instead, 128
+small block operations each touch only data that fits in SRAM. Flash
+Attention reduces HBM memory traffic from $O(N^2)$ to
+$O(N^2 d^2 M^{-1})$, a reduction of approximately $7\times$ for this
+configuration. The wall-clock speedup for attention computation is
+$2$--$4\times$ in practice, and the memory savings allow longer sequences
+and larger batch sizes at the same memory budget. Flash Attention is
+now standard in production inference systems.
+
+\section{Post-Training Quantization}
+\label{sec:quantization}
+
+\subsection{Motivation and Formats}
+\label{sec:quant_motivation}
+
+Model weights stored in 32-bit floating point consume 4 bytes per parameter.
+A 70-billion parameter model requires 280 GB in this format --- well beyond
+what a single accelerator can hold. Quantization reduces numerical precision
+to decrease memory footprint and accelerate computation, at the cost of
+some representational accuracy.
+
+The common formats form a hierarchy of memory reduction. Full-precision
+FP32 (4 bytes per parameter) is used for training but rarely for inference.
+16-bit formats (FP16 and BF16, 2 bytes per parameter) are the current
+standard for inference, halving memory relative to FP32. 8-bit integer
+quantization (INT8, 1 byte per parameter) halves memory again and enables
+faster integer arithmetic on hardware that supports it. 4-bit quantization
+(INT4, 0.5 bytes per parameter) enables the largest memory reduction but
+requires careful handling to preserve model quality.
+
+\subsection{Quantization Formula}
+\label{sec:quant_formula}
+
+Quantization maps floating-point values to a discrete set of integer values.
+For symmetric INT8 quantization:
+
+\begin{equation}
+\label{eq:quantize}
+x_q = \operatorname{round}\!\left(\frac{x}{S}\right), \quad
+x \approx S \cdot x_q
+\end{equation}
+
+where $S$ is the scale factor determined by the value range of the tensor:
+
+\begin{equation}
+\label{eq:scale}
+S = \frac{x_{\max} - x_{\min}}{2^b - 1}
+\end{equation}
+
+with $b$ bits (8 for INT8, 4 for INT4). The quantization error grows as
+$b$ decreases, since fewer discrete levels represent the same range of values.
+
+\subsection{Activation-Aware Weight Quantization}
+\label{sec:awq}
+
+Naive uniform quantization often degrades model quality, particularly at
+4-bit precision, because quantization error in some weights damages output
+quality far more than equal error in others. AWQ~\cite{lin2023awq} addresses
+this by making the quantization scale aware of which weights matter most.
+
+The key insight is that a quantization error in weight $w$ causes output
+error proportional to both the error magnitude and the magnitude of the
+corresponding input activation $x$. A weight interacting with consistently
+large activations is \emph{salient} --- small errors there are amplified.
+Weights interacting with small activations are forgiving of larger errors.
+
+AWQ identifies salient channels by running a representative calibration
+dataset through the model and recording the mean activation magnitude per
+input channel. Channels with large mean activations are salient; those
+with small mean activations are not. Quantization is then made
+asymmetrically careful about salient channels through a per-channel scaling
+trick.
+
+The scaling exploit follows from a simple algebraic identity:
+
+\begin{equation}
+\label{eq:awq_identity}
+y = w \cdot x = (w \cdot s) \cdot (x / s)
+\end{equation}
+
+For a salient channel with large $x$, we apply a scale $s > 1$ to the
+weight ($w' = w \cdot s$) and the inverse to the input ($x' = x / s$).
+Scaling $w'$ up spreads the weight values over more of the quantization
+grid, reducing the relative rounding error for that channel --- effectively
+purchasing more precision where it matters at no increase in bit width.
+The inverse scaling of the input preserves the mathematical output exactly.
+
+The input rescaling would normally require an extra division at inference
+time. AWQ avoids this overhead by fusing $1/s$ permanently into the
+preceding layer normalization weights, so the scaled activation arrives
+at the linear layer automatically with no additional computation. The
+result is a quantized model with accuracy close to the full-precision
+baseline and inference speed identical to a standard quantized model.
+
+\begin{algorithm}[H]
+\caption{AWQ: Activation-Aware Weight Quantization}
+\label{alg:awq}
+\begin{algorithmic}[1]
+\Require Weights $\mathbf{W}$, calibration dataset $\mathcal{D}_{\text{calib}}$
+\State \textbf{Phase 1 --- Calibration:} forward pass on
+    $\mathcal{D}_{\text{calib}}$; compute mean activation magnitude
+    $\mathbf{x}_{\text{mag}}$ per input channel
+\State \textbf{Phase 2 --- Scale search:} for each candidate $\alpha$,
+    compute $\mathbf{s} \leftarrow \mathbf{x}_{\text{mag}}^\alpha$;
+    pseudo-quantize $\hat{\mathbf{W}} \leftarrow
+    \operatorname{Quantize}(\mathbf{W} \odot \mathbf{s})$;
+    evaluate reconstruction error
+    $\mathcal{E} \leftarrow \|\mathbf{W}X -
+    \hat{\mathbf{W}}(X \oslash \mathbf{s})\|_2^2$;
+    retain $\mathbf{s}^*$ minimizing $\mathcal{E}$
+\State \textbf{Phase 3 --- Fusion:} absorb $\mathbf{s}^*$ into preceding
+    layer normalization weights so inference requires no extra operations
+\State \textbf{Phase 4 --- Quantization:} quantize
+    $\mathbf{W} \odot \mathbf{s}^*$ to target bit width; save quantized
+    weights and scale parameters
+\State \Return quantized model
+\end{algorithmic}
+\end{algorithm}
+
+The quality of AWQ depends critically on the calibration dataset matching
+the target inference distribution. Calibrating on one domain and deploying
+on another risks protecting the wrong channels: features that carry large
+activations in English prose may carry small activations in code, so a
+model calibrated on prose may leave code-salient weights under-protected.
+
+\section{Continuous Batching}
+\label{sec:continuous_batching}
+
+\subsection{The Static Batching Problem}
+\label{sec:static_batching}
+
+Static batching groups a fixed set of requests and processes them together
+until all have finished (Figure~\ref{fig:static_batching}). The entire
+batch is held open for as long as the longest sequence requires. Consider
+six requests with total token lengths 6, 7, 8, 4, 7, and 5. The batch
+runs for 8 steps --- the length of the longest sequence --- even though
+four of the six requests finish in 7 steps or fewer. GPU utilization is:
+
+\begin{equation}
+\label{eq:static_util}
+\text{Utilization} = \frac{\sum \text{active tokens}}
+    {\text{batch size} \times \text{max length}}
+    = \frac{6+7+8+4+7+5}{6 \times 8} = \frac{37}{48} \approx 77\%
+\end{equation}
+
+The remaining 23\% is idle time: slots reserved for requests that have
+already finished, waiting for the last request to complete.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/static_batching.png}
+    \caption{Static batching holds all batch slots open until the longest
+    sequence finishes. Requests that finish early leave their slots idle,
+    reducing GPU utilization.}
+    \label{fig:static_batching}
+\end{figure}
+
+\subsection{Continuous Batching}
+\label{sec:cont_batching}
+
+Continuous batching~\cite{yu2022orca} eliminates idle slots by immediately
+replacing a finished request with a new one (Figure~\ref{fig:cont_batching}).
+Rather than waiting for all requests in a batch to finish before accepting
+new work, the scheduler operates at the granularity of individual generation
+steps. When a sequence emits its stop token, its slot is freed and a waiting
+request is inserted into the next iteration. In the ideal case, every slot
+in the batch is occupied at every step and GPU utilization approaches 100\%.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/cont_batching.png}
+    \caption{Continuous batching replaces finished requests immediately,
+    keeping all batch slots occupied. New requests begin processing as
+    soon as a slot becomes available, approaching 100\% GPU utilization.}
+    \label{fig:cont_batching}
+\end{figure}
+
+\textbf{Prefill-decode interference.} Mixing requests in different phases
+introduces a latency challenge. The decode phase generates one token per
+step and is fast but memory-bandwidth-bound. The prefill phase processes
+an entire prompt in a single compute-bound step that may take substantially
+longer. When a long prompt is inserted into a running batch, it stalls
+all decoding requests for the duration of the prefill step, causing a
+spike in inter-token latency for users who are already receiving tokens.
+
+Chunked prefill addresses this by splitting long prompts into smaller
+chunks --- typically a few hundred tokens --- and processing one chunk
+per iteration alongside the ongoing decode operations. The prefill for
+a new request is spread over multiple iterations rather than completed
+in a single disruptive step, smoothing inter-token latency for existing
+requests at the cost of slightly longer time-to-first-token for the new
+one. The right chunk size trades off these two concerns and is typically
+tuned per deployment.
+
+\section{KV Caching and Paged Attention}
+\label{sec:kv_cache}
+
+\subsection{KV Caching}
+\label{sec:kv_fundamentals}
+
+Autoregressive generation at each step $t+1$ requires attending over all
+$t$ previous tokens. Without caching, the keys and values for every
+previous token would be recomputed at each step --- work that grows linearly
+with sequence length and is entirely redundant since previous tokens do not
+change. KV caching stores the computed keys and values for all previous
+tokens and reuses them at each subsequent step (Figure~\ref{fig:kv_cache}).
+
+At step $t+1$, only the new token's query, key, and value need to be
+computed:
+
+\begin{equation}
+\label{eq:kv_new}
+\mathbf{q}_{t+1} = \mathbf{x}_{t+1}\mathbf{W}^Q, \quad
+\mathbf{k}_{t+1} = \mathbf{x}_{t+1}\mathbf{W}^K, \quad
+\mathbf{v}_{t+1} = \mathbf{x}_{t+1}\mathbf{W}^V
+\end{equation}
+
+The new key and value are appended to the cache:
+
+\begin{equation}
+\label{eq:kv_cache_update}
+\mathbf{K}_{\text{ctx}} = [\mathbf{k}_1, \ldots, \mathbf{k}_t,
+    \mathbf{k}_{t+1}], \quad
+\mathbf{V}_{\text{ctx}} = [\mathbf{v}_1, \ldots, \mathbf{v}_t,
+    \mathbf{v}_{t+1}]
+\end{equation}
+
+Attention is then computed with the full context at cost proportional
+to the current sequence length, not the full model:
+
+\begin{equation}
+\label{eq:kv_attention}
+\mathbf{o}_{t+1} = \text{softmax}\!\left(
+    \frac{\mathbf{q}_{t+1}\mathbf{K}_{\text{ctx}}^\top}{\sqrt{d_k}}
+\right)\mathbf{V}_{\text{ctx}}
+\end{equation}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/kv_cache.png}
+    \caption{KV caching stores computed keys and values for all previous
+    tokens. At each decode step, only the new token requires projection;
+    the cached keys and values are retrieved and concatenated to form the
+    full attention context.}
+    \label{fig:kv_cache}
+\end{figure}
+
+The memory cost of the KV cache is substantial. For a model with $L$
+layers, hidden dimension $h$, serving a batch of $b$ sequences each of
+length $s$ in 16-bit precision:
+
+\begin{equation}
+\label{eq:kv_memory}
+\text{KV cache memory} = 2 \times b \times s \times L \times h \times 2
+    \text{ bytes}
+\end{equation}
+
+For a 70-billion parameter model ($L = 80$, $h = 8192$) with batch size
+32 and sequence length 2048, this evaluates to approximately 171 GB ---
+comparable to the model weights themselves. Managing this memory efficiently
+is essential for serving long sequences or large batches.
+
+\subsection{Paged Attention}
+\label{sec:paged_attention}
+
+Naive KV cache management pre-allocates a contiguous block of memory for
+each request sized to its maximum possible sequence length. Since actual
+generation lengths are unknown in advance and vary widely across requests,
+this wastes roughly 60\% of KV cache memory on average.
+
+Paged Attention~\cite{kwon2023efficient} applies the virtual memory
+abstraction from operating systems to KV cache management
+(Figure~\ref{fig:paged_attn}). The cache for each sequence is stored
+in fixed-size physical blocks --- analogous to memory pages --- which need
+not be contiguous. A block table maps the logical token positions for each
+request to their actual physical blocks, allowing the inference engine to
+allocate and free memory at block granularity as sequences grow and
+terminate.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/paged_attn.png}
+    \caption{Paged Attention stores KV cache in fixed-size physical blocks
+    mapped via a block table, analogous to virtual memory paging. Memory
+    is allocated and freed at block granularity, eliminating pre-allocation
+    waste and enabling efficient sharing of common prefixes.}
+    \label{fig:paged_attn}
+\end{figure}
+
+Physical blocks are allocated on demand as a sequence grows and freed
+immediately when the sequence terminates. Memory waste drops from roughly
+60\% under pre-allocation to under 5\%. An additional benefit is
+\emph{prefix sharing}: when multiple requests share a common prefix ---
+a system prompt, for example --- their physical blocks for that prefix can
+be the same memory, with the block table pointing different logical
+sequences to the same physical blocks. This can substantially reduce
+memory usage in deployments where many users share the same system prompt.
+Paged Attention is also what makes continuous batching practical: because
+memory is allocated per-block rather than pre-reserved per-request, new
+requests can be inserted into the batch as long as free blocks exist,
+without needing to know their final length in advance.
+
+\section{Speculative Sampling}
+\label{sec:speculative_sampling}
+
+\subsection{The Sequential Bottleneck}
+\label{sec:speculative_motivation}
+
+Autoregressive generation is inherently sequential: each token depends on
+all previous tokens, so tokens cannot be generated in parallel within a
+single request. This sequential dependency is the fundamental bottleneck
+of the decode phase. Speculative sampling~\cite{leviathan2023fast} exploits
+a structural observation to break this bottleneck: verifying a candidate
+token sequence is cheaper than generating it.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/speculative_sampling.png}
+    \caption{Speculative sampling uses a small draft model to propose $k$
+    candidate tokens autoregressively, then verifies all $k$ candidates
+    with the large target model in a single parallel forward pass. Accepted
+    tokens are kept; the first rejected token triggers resampling from
+    the target model.}
+    \label{fig:speculative_sampling}
+\end{figure}
+
+\subsection{Algorithm and Analysis}
+\label{sec:speculative_algo}
+
+A small, fast \emph{draft model} generates $k$ candidate tokens
+autoregressively. A large, high-quality \emph{target model} then evaluates
+all $k$ candidates in a single parallel forward pass --- because the
+candidates are already determined, the target model can compute their
+probabilities simultaneously rather than sequentially. Candidates are
+accepted or rejected from left to right according to:
+
+\begin{equation}
+\label{eq:speculative_accept}
+P(\text{accept token } x) = \min\!\left(1,\, \frac{p_{\text{target}}(x)}
+    {p_{\text{draft}}(x)}\right)
+\end{equation}
+
+If the target model assigns at least as much probability to the candidate
+as the draft model, it is accepted with certainty. If the target assigns
+less probability, it is accepted with probability equal to the ratio.
+This acceptance rule guarantees that the distribution of the accepted
+sequence is identical to sampling directly from the target model --- there
+is no quality degradation.
+
+When a candidate is rejected, one token is sampled from the corrected
+distribution at that position and speculation restarts from there. If all
+$k$ candidates are accepted, one additional token is sampled from the
+target model, yielding $k + 1$ tokens from a single target model pass.
+
+The speedup depends on the acceptance rate $\alpha$ and the speed ratio
+$\beta$ between draft and target models. If the draft model is $\beta$
+times faster than the target and accepts at rate $\alpha$, the effective
+speedup over running the target model alone is:
+
+\begin{equation}
+\label{eq:speculative_speedup}
+\text{Speedup} = \frac{\alpha k}{\dfrac{k}{\beta} + 1}
+\end{equation}
+
+The numerator $\alpha k$ is the expected number of tokens accepted per
+target pass; the denominator is the total time for one speculation cycle
+(draft time $k/\beta$ plus one target pass). With $k = 5$ candidates,
+$\alpha = 0.7$ acceptance rate, and $\beta = 8$ speed ratio:
+
+\begin{equation}
+\text{Speedup} = \frac{0.7 \times 5}{5/8 + 1} = \frac{3.5}{1.625}
+    \approx 2.2\times
+\end{equation}
+
+In practice, speculative sampling provides $2$--$3\times$ speedup in
+the decode phase with no quality degradation. The main practical
+challenges are maintaining and serving the draft model, and ensuring
+the draft model's distribution is close enough to the target's to
+achieve high acceptance rates. When the draft and target models are
+trained on similar data, acceptance rates of 0.7--0.9 are typical for
+common generation tasks.
+
+\section{Multi-Adapter Serving with LoRA}
+\label{sec:lora_serving}
+
+LoRA adapters (Section~\ref{sec:lora}) enable efficient
+serving of many specialized models from a single base model. The base model
+weights are loaded once and shared across all requests; each request
+specifies which adapter to apply, and only the small adapter matrices
+need to be swapped.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/peft_lora.png}
+    \caption{LoRA adapters augment the frozen base model weights with small
+    trainable low-rank matrices. During inference, the base model
+    computation is shared across all adapters; only the adapter-specific
+    term $\mathbf{Z}\mathbf{B}\mathbf{A}$ differs per request.}
+    \label{fig:peft_lora}
+\end{figure}
+
+For inference, the base model computation $\mathbf{Z}\mathbf{W}$ is shared
+across all requests regardless of which adapter they use. Only the
+adapter-specific term is unique:
+
+\begin{equation}
+\label{eq:lora_inference}
+\mathbf{Y} = \mathbf{Z}(\mathbf{W} + \mathbf{B}\mathbf{A})
+    = \mathbf{Z}\mathbf{W} + \mathbf{Z}\mathbf{B}\mathbf{A}
+\end{equation}
+
+This decomposition enables a natural serving architecture
+(Figure~\ref{fig:multi_lora_adapter}): the base model occupies accelerator
+memory permanently; a set of adapters is stored in host memory; frequently
+used adapters are promoted to accelerator memory cache; and requests using
+different adapters can be batched together, sharing the base model forward
+pass and branching only at the adapter terms.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/multi_lora_adapter.png}
+    \caption{Multi-adapter serving loads the base model once in accelerator
+    memory and caches frequently-used LoRA adapters. Requests using
+    different adapters are batched together, sharing base model computation
+    and adding their respective adapter contributions.}
+    \label{fig:multi_lora_adapter}
+\end{figure}
+
+The memory advantage is substantial. Serving $n$ fully fine-tuned copies
+of a large model requires $n$ times the model memory. With LoRA, the
+memory cost is one base model plus $n$ small adapters --- typically two
+to three orders of magnitude less adapter memory than full model memory.
+For example, ten adapters each with 100 million parameters add less than
+1\% to the memory cost of a 70-billion parameter base model.
+
+\section{Concurrent Model Execution}
+\label{sec:concurrent_execution}
+
+When multiple distinct models must be served simultaneously --- for A/B
+testing, for serving different model sizes to different user tiers, or
+for running specialized models for different tasks --- the accelerator
+cluster must be partitioned accordingly.
+
+\textbf{Separate device groups} (Figure~\ref{fig:con_device_groups}) assign
+dedicated accelerators to each model. Each model gets predictable,
+uncontended resources and the two models do not interfere with each other's
+latency. The trade-off is that resources allocated to one model cannot be
+used by the other, which wastes capacity when request rates are uneven.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/con_device_groups.png}
+    \caption{Separate device groups assign dedicated accelerators to each
+    model, providing predictable performance at the cost of inflexibility
+    when request rates are uneven.}
+    \label{fig:con_device_groups}
+\end{figure}
+
+\textbf{Shared resources} (Figure~\ref{fig:con_all_devices}) time-multiplex
+all accelerators across models. Both models can use the full accelerator
+bandwidth when needed, and scheduling can be adapted to actual request
+rates. The trade-off is more complex scheduling and the potential for one
+model's heavy traffic to delay another's latency.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.7\textwidth]{images/con_all_devices.png}
+    \caption{Shared resources time-multiplex the full accelerator cluster
+    across multiple models, improving utilization when request rates are
+    variable at the cost of scheduling complexity.}
+    \label{fig:con_all_devices}
+\end{figure}
+
+The choice between these configurations depends on the predictability of
+traffic patterns, the latency sensitivity of each model's requests, and
+the operational complexity the team can manage. In practice, many
+deployments use a hybrid approach: models with strict latency requirements
+get dedicated groups, while lower-priority models share remaining capacity.
+
+\section{Practical Deployment}
+\label{sec:inference_deployment}
+
+The techniques in this chapter interact and compose. A production inference
+system typically combines continuous batching (to maximize utilization),
+paged attention (to manage KV cache memory efficiently), flash attention
+(to reduce attention memory traffic), quantization (to reduce model weight
+memory and accelerate computation), and tensor parallelism (to distribute
+large models across devices). Each technique addresses a different
+bottleneck, and their benefits are largely additive.
+
+Sequence length deserves particular attention in deployment planning.
+Longer sequences increase KV cache memory quadratically when batch size
+is held fixed, reduce maximum batch size, and increase prefill time.
+Systems serving long-context requests benefit from allocating more memory
+to the KV cache relative to the model weights, using aggressive chunked
+prefill to limit prefill-decode interference, and potentially routing
+long and short requests to separate resource pools.
+
+Cost optimization follows naturally from understanding the bottlenecks.
+The decode phase is memory-bandwidth-bound, so quantization has large
+impact: INT8 weights read twice as fast as FP16 weights, directly
+accelerating decode throughput. The prefill phase is compute-bound,
+so quantization has less impact there, but flash attention significantly
+reduces its memory traffic. Continuous batching and paged attention
+together ensure that available accelerator memory is used productively
+rather than wasted on idle slots or pre-allocated but unused KV cache.
+Speculative sampling improves decode latency without changing memory
+requirements, at the cost of running and serving a draft model. The
+right combination of techniques depends on whether the deployment is
+latency-critical (interactive chat) or throughput-critical (batch
+processing), and on the distribution of sequence lengths expected in
+production traffic.
+
+\section{Conclusion}
+\label{sec:inference_conclusion}
+
+The techniques in this chapter all trace back to the same two
+characteristics of inference that distinguish it from training. The prefill
+phase is compute-bound and amenable to the same parallelism strategies used
+in training. The decode phase is memory-bandwidth-bound and sequential,
+which is why so much inference optimization energy concentrates there:
+flash attention reduces memory traffic within each step, quantization
+reduces the memory that must be read per step, KV caching eliminates
+redundant recomputation across steps, paged attention manages cache memory
+without waste, continuous batching keeps the hardware occupied across
+steps from different requests, and speculative sampling generates multiple
+tokens per target model pass, breaking the sequential bottleneck directly.
+
+These techniques are not independent choices but a composable set of
+tools. The most effective production inference systems combine all of them,
+each addressing a different binding constraint, producing a system that
+is more than the sum of its parts.
+
+Chapter~\ref{ch:rlhf} turns from the engineering of inference to the
+training methodology that determines what a model does with each inference
+request --- examining how reinforcement learning from human feedback shapes
+model behavior toward safety, honesty, and helpfulness.
