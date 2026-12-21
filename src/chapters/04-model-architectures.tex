@@ -3,11 +3,11 @@
 
 \section{Introduction}
 
-The architecture of a generative AI model determines how it processes information, what patterns it can learn, and ultimately what it can generate. While Chapter 3 established that generative models learn to sample from data distributions, this chapter explores the concrete neural network structures that enable this learning. The transformer architecture, introduced in the landmark 2017 paper ``Attention Is All You Need,'' has become the foundation for nearly all modern generative AI systems, from language models like GPT and Claude to multimodal systems that process both text and images.
+The architecture of a generative AI model determines how it processes information, what patterns it can learn, and ultimately what it can generate. While Chapter~\ref{ch:core-concepts} established that generative models learn to sample from data distributions, this chapter explores the concrete neural network structures that enable this learning. The transformer architecture, introduced in the landmark 2017 paper ``Attention Is All You Need,'' has become the foundation for nearly all modern generative AI systems, from language models like GPT and Claude to multimodal systems that process both text and images.
 
-Understanding model architectures requires grasping several interconnected concepts: how inputs are converted to numerical representations (embeddings), how information flows through layers of the network (self-attention and feedforward layers), how the architecture enforces certain computational patterns (causal masking for autoregressive generation), and how training objectives shape what the model learns. This chapter provides a detailed technical explanation of these components, focusing on the three main transformer variants—encoder-only, decoder-only, and encoder-decoder architectures—and explaining when and why each is used.
+Understanding model architectures requires grasping several interconnected concepts: how inputs are converted to numerical representations (embeddings), how information flows through layers of the network (self-attention and feedforward layers), how the architecture enforces certain computational patterns (causal masking for autoregressive generation), and how training objectives shape what the model learns. This chapter provides a detailed technical explanation of these components, focusing on the three main transformer variants (encoder-only, decoder-only, and encoder-decoder architectures) and explaining when and why each is used.
 
-The material builds directly on the mathematical foundations from Chapter 2. We'll see how matrix multiplications implement learned transformations, how dot products measure similarity in attention mechanisms, how softmax converts scores to probabilities, and how cross-entropy loss guides learning. By understanding these architectural details, you'll gain insight into both the capabilities and limitations of current generative AI systems.
+The material builds directly on the mathematical foundations from Chapter~\ref{ch:minimal-math}. We'll see how matrix multiplications implement learned transformations, how dot products measure similarity in attention mechanisms, how softmax converts scores to probabilities, and how cross-entropy loss guides learning. By understanding these architectural details, you'll gain insight into both the capabilities and limitations of current generative AI systems.
 
 \section{Overview of Transformer-Based Language Model Architectures}
 
@@ -17,7 +17,7 @@ Modern large language models are built on three architectural patterns, each sui
 
 \textbf{Transformer Encoder (Masked Language Models):} These models process entire sequences bidirectionally, allowing each position to attend to all other positions. Representative models include BERT (Bidirectional Encoder Representations from Transformers), RoBERTa, ALBERT, DeBERTa, and XLM-RoBERTa. Encoders excel at understanding tasks like classification, named entity recognition, and question answering where the full context is available upfront.
 
-\textbf{Transformer Decoder (Causal Language Models):} These models generate sequences autoregressively, predicting one token at a time with access only to previous tokens. This category includes all major generative language models: the Claude family (Anthropic), ChatGPT and GPT-4 (OpenAI), Llama family (Meta), Mistral, and most other conversational AI systems. Decoders are optimized for generation tasks where output is produced sequentially.
+\textbf{Transformer Decoder (Causal Language Models):} These models generate sequences autoregressively, predicting one token at a time with access only to previous tokens. This category includes the GPT series (OpenAI)~\cite{brown2020gpt3}, the Llama family (Meta)~\cite{grattafiori2024llama3}, Mistral, DeepSeek~\cite{deepseek2024v3}, and Kimi~\cite{kimi2025k2}. Most widely used chat assistants are understood to be built this way, although some companies, such as OpenAI and Anthropic, do not publish the full architecture of their current models. Decoders are optimized for generation tasks where output is produced sequentially.
 
 \textbf{Transformer Encoder-Decoder (Sequence-to-Sequence Models):} These combine an encoder that processes input sequences bidirectionally with a decoder that generates output autoregressively. Models include BART, T5, Pegasus, and various sequence-to-sequence architectures. Encoder-decoders excel at transformation tasks like translation, summarization, and structured generation where clear input-output separation exists.
 
@@ -28,16 +28,10 @@ The choice between these architectures involves fundamental trade-offs:
 \begin{itemize}
     \item \textbf{Bidirectional vs. Causal Context:} Encoders see the full sequence, enabling richer representations but preventing sequential generation. Decoders see only previous tokens, enabling generation but with more limited context at each step.
     \item \textbf{Task Suitability:} Encoders are natural for discriminative tasks (classification, extraction), decoders for generative tasks (completion, conversation), and encoder-decoders for structured transformation (translation, summarization).
-    \item \textbf{Efficiency Considerations:} For generation, decoder-only models are often more efficient because they cache previous computations (via KV caching), while encoder-decoders must process the entire input for each generated token.
+    \item \textbf{Efficiency Considerations:} Both decoder-only and encoder-decoder models generate efficiently: the encoder of an encoder-decoder model processes the input once, and both decoders cache the keys and values of earlier tokens (KV caching). The practical difference is simplicity: a decoder-only model needs one stack of layers and one cache, while an encoder-decoder model needs two stacks and must also keep the encoder outputs for cross-attention.
 \end{itemize}
 
 The trend in recent years has strongly favored decoder-only architectures for large-scale language models. This reflects the recognition that with sufficient scale and appropriate training, causal language models can perform both understanding and generation tasks effectively, while providing simpler architectures and more efficient inference.
-
-% ============================================================
-% REWRITE: Transformer Encoder Architecture through MLP
-% Replaces the existing content from \section{Transformer Encoder Architecture}
-% through the end of \section{Multi-Layer Perceptron (Feedforward Network)}
-% ============================================================
 
 \section{Transformer Encoder Architecture}
 
@@ -50,7 +44,7 @@ was updated at each step. This sequential processing was a fundamental
 bottleneck: because each step depended on the previous one, training could not
 be parallelized across the sequence, and long-range dependencies were difficult
 to learn because information had to pass through many intermediate steps before
-influencing a distant position --- each additional step compounding the risk of
+influencing a distant position, with each additional step compounding the risk of
 gradients shrinking to nothing during backpropagation
 (see Equation~\ref{eq:chain-rule}).
 
@@ -67,9 +61,9 @@ dependencies no harder to learn than short-range ones.
 
 Every transformer layer combines two operations in sequence: self-attention,
 which aggregates information across positions, and a feedforward network (MLP),
-which transforms each position's representation independently. This pairing ---
-one operation that mixes information across positions, one that processes each
-position in isolation --- is repeated $N$ times as the signal passes through
+which transforms each position's representation independently. This pairing
+(one operation that mixes information across positions, one that processes each
+position in isolation) is repeated $N$ times as the signal passes through
 $N$ stacked layers. The encoder architecture described in this section
 instantiates this pattern for bidirectional sequence understanding.
 
@@ -105,10 +99,11 @@ flows through the network.
 
 \subsection{Embeddings: From Tokens to Vectors}
 
-\textbf{Token Embeddings:} Each token in the vocabulary (typically
-30,000--100,000 tokens) is associated with a learned embedding vector of
-dimension $h$ (commonly 768, 1024, or larger). The embedding layer is
-essentially a lookup table --- a matrix $\mathbf{E}_{token}$ of shape
+\textbf{Token Embeddings:} Each token in the vocabulary (about 30,000 tokens
+for BERT~\cite{devlin2019bert}, and up to about 200,000 for recent language
+models, as discussed in Chapter~\ref{ch:core-concepts}) is associated with a
+learned embedding vector of dimension $h$ (commonly 768, 1024, or larger). The
+embedding layer is essentially a lookup table: a matrix $\mathbf{E}_{token}$ of shape
 $(\text{vocab\_size},\, h)$. Given input token IDs, we retrieve the
 corresponding rows:
 
@@ -120,14 +115,18 @@ This produces a matrix of shape $(s, h)$ where each row is the embedding of
 one token.
 
 \textbf{Position Embeddings:} Transformers have no inherent notion of sequence
-order --- the self-attention mechanism treats the input as an unordered set.
-To inject positional information, we add position embeddings. Modern models
-often use learned position embeddings --- a matrix $\mathbf{E}_{pos}$ of shape
+order: the self-attention mechanism treats the input as an unordered set.
+To inject positional information, we add position embeddings. Encoder models
+such as BERT use learned position embeddings, a matrix $\mathbf{E}_{pos}$ of shape
 $(\text{max\_sequence\_length},\, h)$:
 
 \begin{equation}
 \mathbf{X}_{pos} = \mathbf{E}_{pos}[\text{position\_ids}]
 \end{equation}
+
+Most modern decoder-only language models instead encode position inside the
+attention computation, using rotary position embeddings
+(Section~\ref{sec:rope}).
 
 \textbf{Combined Input:} The final input to the encoder is the sum of token
 and position embeddings:
@@ -178,7 +177,7 @@ that would otherwise suffer from vanishing gradients owing to chain rule (Sectio
 
 \textbf{Layer normalization (LayerNorm)}~\cite{ba2016layernorm} stabilizes the
 activations at each layer. As a $s \times h$ matrix  passes through $N$ stacked
-transformations, the scale of its activations can drift --- growing very large
+transformations, the scale of its activations can drift, growing very large
 (causing gradient explosion) or collapsing toward zero (causing gradient
 vanishing). The vanishing gradient problem is a direct consequence of the chain
 rule (Equation~\ref{eq:chain-rule}): when gradients are multiplied through
@@ -191,23 +190,22 @@ shift parameters $\boldsymbol{\gamma}$ and $\boldsymbol{\beta}$:
 \begin{equation}
 \text{LayerNorm}(\mathbf{x}) =
     \boldsymbol{\gamma} \odot
-    \frac{\mathbf{x} - \mu}{\sigma + \epsilon}
+    \frac{\mathbf{x} - \mu}{\sqrt{\sigma^2 + \epsilon}}
     + \boldsymbol{\beta}
 \end{equation}
 
 where $\mu = \frac{1}{h}\sum_{j=1}^{h} x_j$ is the mean of the $h$ elements,
-$\sigma = \sqrt{\frac{1}{h}\sum_{j=1}^{h}(x_j - \mu)^2}$ is their standard
-deviation, $\epsilon$ is a small constant for numerical stability, and
+$\sigma^2 = \frac{1}{h}\sum_{j=1}^{h}(x_j - \mu)^2$ is their variance, $\epsilon$ is a small constant for numerical stability, and
 $\odot$ denotes elementwise multiplication. Crucially, this normalization
-operates on each token's representation independently --- the statistics
-$\mu$ and $\sigma$ are computed over the $h$ features of a single token,
+operates on each token's representation independently: the statistics
+$\mu$ and $\sigma^2$ are computed over the $h$ features of a single token,
 not across the batch or across sequence positions. This makes LayerNorm
 invariant to batch size and sequence length, which are both variable in
 language model training.
 
 The learned parameters $\boldsymbol{\gamma}$ and $\boldsymbol{\beta}$, both
 of shape $(h,)$, allow the model to restore any scale and shift that is
-useful after normalization --- LayerNorm does not force the representation into
+useful after normalization. LayerNorm does not force the representation into
 a fixed range, it simply removes uncontrolled drift. Note that in the equations
 above, LayerNorm is applied \emph{after} the residual addition (post-norm).
 Modern large language models typically apply it \emph{before} the sublayer
@@ -224,7 +222,7 @@ Self-attention is the operation that distinguishes transformers from all
 prior sequence models. Rather than passing information from one token to
 another through a chain of sequential steps, self-attention allows every
 position to directly compare itself to every other position and gather
-information from whichever positions are most relevant --- in a single
+information from whichever positions are most relevant, in a single
 parallel operation over the entire sequence.
 
 The mechanism is built around three learned linear projections of the input,
@@ -237,9 +235,9 @@ named for their roles in an information retrieval analogy:
 \end{itemize}
 
 Each token projects itself into all three roles simultaneously. The attention
-weight between two tokens is computed as the dot product of one token's query
-vector with the other's key vector --- a measure of how relevant the second
-token is to the first. These weights are then used to form a weighted sum of
+score between two tokens is the dot product of one token's query vector with
+the other's key vector, a measure of how relevant the second token is to the
+first. A softmax turns these scores into attention weights, and the weights are then used to form a weighted sum of
 value vectors, producing an output that blends information from across the
 sequence in proportion to relevance.
 
@@ -286,7 +284,7 @@ attention:
 \end{equation}
 
 The dot products $\mathbf{Q}\mathbf{K}^\top$ produce an $(s \times s)$ matrix
-of raw attention scores --- one score for every pair of positions. Dividing by
+of raw attention scores, one score for every pair of positions. Dividing by
 $\sqrt{d_h}$ prevents the dot products from growing large in magnitude as
 $d_h$ increases, which would push the softmax into regions of very small
 gradients. Softmax then converts the scores into a probability distribution
@@ -403,7 +401,7 @@ cross-entropy (Section~\ref{sec:cross-entropy}) loss over all masked positions i
 The second equality follows directly from the one-hot structure: because
 $y_{i,v} = 0$ for every $v \neq v^*_i$, all terms in the inner sum vanish
 except the one corresponding to the true token, leaving only
-$-\log p_{i,v^*_i}$---the negative log-probability the model assigned to the
+$-\log p_{i,v^*_i}$, the negative log-probability the model assigned to the
 correct answer at masked position $i$.
 
 This objective forces the model to use bidirectional context to predict masked tokens, resulting in rich contextual representations.
@@ -418,9 +416,9 @@ sequences. Unlike text, which is already a discrete sequence of tokens, images a
 continuous 2D grids of pixels. The Vision Transformer (ViT)
 \cite{dosovitskiy2020image} bridges this gap through \textit{patchification}:
 dividing the image into a regular grid of small patches, converting each patch
-into a vector, and treating the resulting sequence as the transformer's input---in
+into a vector, and treating the resulting sequence as the transformer's input, in
 direct analogy to how words are converted into token embeddings in a language model
-(Figure~\ref{fig:vit_patchify}). How image token sequences are combined with text in multimodal models depends on the architecture. The simplest approach — used in most modern systems — concatenates projected image embeddings directly into the text token sequence.
+(Figure~\ref{fig:vit_patchify}). How image token sequences are combined with text in multimodal models depends on the architecture. The simplest approach, used by models such as LLaVA~\cite{liu2023llava} and Qwen2-VL~\cite{wang2024qwen2vl}, projects the image embeddings to the language model's hidden dimension and places them directly in the text token sequence (Section~\ref{sec:multimodal}).
 
 \begin{figure}[htbp]
     \centering
@@ -435,8 +433,8 @@ direct analogy to how words are converted into token embeddings in a language mo
 
 \subsection{Patchification and Projection}
 
-Given an input image of shape $(H, W, C)$---height, width, and number of channels
-(e.g., $C=3$ for RGB)---the image is divided into a grid of $N = HW / P^2$
+Given an input image of shape $(H, W, C)$ (height, width, and number of channels,
+e.g., $C=3$ for RGB), the image is divided into a grid of $N = HW / P^2$
 non-overlapping square patches, each of spatial size $P \times P$ pixels. A
 typical choice is $P = 16$, which yields $N = 196$ patches for a
 $224{\times}224$ image.
@@ -469,7 +467,7 @@ classification tasks.
 \textbf{Why patches and not pixels?} Attending over every pixel of a
 $224{\times}224$ image would require processing a sequence of 50,176 tokens,
 making the quadratic cost of self-attention completely intractable. With
-$P{=}16$, the sequence shrinks to 196 tokens---a 256$\times$ reduction---while
+$P{=}16$, the sequence shrinks to 196 tokens, a 256$\times$ reduction, while
 each patch still captures a meaningful local region.
 
 \subsection{Recent Variants in Patchification}
@@ -545,7 +543,7 @@ tunable accuracy--compute trade-off within a single checkpoint.
 NaViT (Native Resolution ViT) \cite{dehghani2023navit} eliminates fixed-resolution
 resizing entirely (Figure~\ref{fig:navit}). Each image is patchified at its original resolution and aspect
 ratio, and the resulting variable-length patch sequences from multiple images are
-\textit{packed} into a single training sequence---a technique called
+\textit{packed} into a single training sequence, a technique called
 \textit{Patch n' Pack}, inspired by sequence packing in NLP. Attention masks enforce
 a block-diagonal structure that prevents patches from different images attending to
 one another, preserving per-image independence. This removes distortion completely,
@@ -582,7 +580,7 @@ The key difference lies in the attention mechanism. Decoders use \textbf{causal 
 This is implemented by modifying the attention computation:
 
 \begin{equation}
-\text{Attention}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \text{softmax}\left(\frac{\mathbf{Q}\mathbf{K}^T + \mathbf{M}}{\sqrt{d_k}}\right) \mathbf{V}
+\text{Attention}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \text{softmax}\left(\frac{\mathbf{Q}\mathbf{K}^T}{\sqrt{d_h}} + \mathbf{M}\right) \mathbf{V}
 \end{equation}
 
 where $\mathbf{M}$ is a causal mask matrix:
@@ -594,9 +592,9 @@ where $\mathbf{M}$ is a causal mask matrix:
 \end{cases}
 \end{equation}
 
-Adding $-\infty$ to future positions ensures that after softmax, their attention weights are zero. Position $i$ can attend to positions $0, 1, \ldots, i$ but not to positions $i+1, i+2, \ldots$.
+Adding $-\infty$ to future positions ensures that after softmax, their attention weights are zero. Position $i$ can attend to positions $1, 2, \ldots, i$ but not to positions $i+1, i+2, \ldots$.
 
-\textbf{Why Causal Masking?} This enforces the autoregressive property: when predicting token $i$, the model can only use tokens $0$ through $i-1$. This matches the generation setting where we generate tokens sequentially without knowing future tokens.
+\textbf{Why Causal Masking?} This enforces the autoregressive property. The output at position $i$ is used to predict the \emph{next} token, $i+1$, so it may use tokens $1$ through $i$ but nothing after them. This matches the generation setting where we generate tokens sequentially without knowing future tokens.
 
 \subsection{Autoregressive Generation}
 
@@ -623,9 +621,9 @@ p(\mathbf{v}) = \prod_{i=1}^{T} p(v_i \mid v_1, \ldots, v_{i-1})
 
 Each factor $p(v_i \mid v_1, \ldots, v_{i-1})$ is the probability the model
 assigns to token $v_i$ being the correct next token, given every token that
-has appeared before it. The decoder computes this distribution at position $i$
-by attending only to positions $1$ through $i-1$ (enforced by the causal mask
-described above), projecting the resulting hidden state through $\mathbf{W}_{vocab}$,
+has appeared before it. The decoder computes this distribution from the output at
+position $i-1$, which attends only to positions $1$ through $i-1$ (enforced by
+the causal mask described above), projecting the resulting hidden state through $\mathbf{W}_{vocab}$,
 and applying softmax to produce a probability over all $|\mathcal{V}|$ vocabulary
 items. Generation then proceeds left to right: once $v_i$ is sampled or
 selected, it is appended to the context and the process repeats for position
@@ -659,9 +657,9 @@ The loss function for causal language modeling has the same cross-entropy form
 derived in Section~\ref{sec:encoder-loss-function}, with one structural
 difference: rather than summing only over the subset of masked positions, the
 loss is computed at every position in the sequence, because every token is a
-prediction target. Using the same notation as before---$\mathbf{p}_i$ for the
+prediction target. Using the same notation as before ($\mathbf{p}_i$ for the
 predicted distribution at position $i$, $\mathbf{y}_i$ for the one-hot target,
-and $v^*_i$ for the true token at position $i$---the loss averaged over all
+and $v^*_i$ for the true token at position $i$), the loss averaged over all
 $T$ positions is:
 
 \begin{equation}
@@ -740,21 +738,21 @@ Mathematically, for decoder hidden state $\mathbf{X}_{dec}$ and encoder outputs 
 The attention computation then proceeds as usual:
 
 \begin{equation}
-\text{CrossAttention}(\mathbf{X}_{dec}, \mathbf{Z}_{enc}) = \text{softmax}\left(\frac{\mathbf{Q}\mathbf{K}^T}{\sqrt{d_k}}\right) \mathbf{V}
+\text{CrossAttention}(\mathbf{X}_{dec}, \mathbf{Z}_{enc}) = \text{softmax}\left(\frac{\mathbf{Q}\mathbf{K}^T}{\sqrt{d_h}}\right) \mathbf{V}
 \end{equation}
 
 This allows each decoder position to attend to all encoder positions, gathering relevant information from the input to inform generation.
 
-\textbf{Example - Translation:} When translating "The cat sat on the mat" to French, the encoder produces contextualized representations of each English word. During generation of "Le chat s'est assis sur le tapis," cross-attention allows the decoder to focus on relevant English words when generating each French word. Generating "chat" (cat) would attend strongly to "cat," while generating "assis" (sat) would attend to "sat."
+\textbf{Example: Translation.} When translating ``The cat sat on the mat'' to French, the encoder produces contextualized representations of each English word. During generation of ``Le chat s'est assis sur le tapis,'' cross-attention allows the decoder to focus on relevant English words when generating each French word. Generating ``chat'' (cat) would attend strongly to ``cat,'' while generating ``assis'' (sat) would attend to ``sat.''
 
 \subsection{Training Encoder-Decoder Models}
 
 Encoder-decoder models are typically trained on paired sequences. Common pre-training objectives include:
 
-\textbf{Span Corruption (T5):} Randomly corrupt spans of input text, then train the model to reconstruct them. For example:
+\textbf{Span Corruption (T5):} Randomly drop spans of input text, replace each dropped span with a unique \emph{sentinel} token, and train the model to output the dropped spans, each introduced by its sentinel~\cite{raffel2020t5}. For example, with sentinels written $\langle X \rangle$, $\langle Y \rangle$, $\langle Z \rangle$:
 \begin{itemize}
-\item Input: ``Thank you for inviting [MASK] to your party [MASK] week.''
-\item Target: ``me last''
+\item Input: ``Thank you for inviting $\langle X \rangle$ to your party $\langle Y \rangle$ week.''
+\item Target: ``$\langle X \rangle$ me $\langle Y \rangle$ last $\langle Z \rangle$''
 \end{itemize}
 
 \textbf{Denoising (BART):} Apply various corruption strategies (token masking, deletion, infilling, permutation) and train to reconstruct the original.
@@ -779,7 +777,7 @@ identifies the true target token $v^*_i$, and the loss is:
 The only structural difference from $\mathcal{L}_{CLM}$ is that the sum runs
 over the $T_{target}$ target tokens rather than all positions in a single
 sequence, and each $\mathbf{p}_i$ is additionally conditioned on
-$\mathbf{Z}_{enc}$---the encoder's representation of the source sequence---which
+$\mathbf{Z}_{enc}$ (the encoder's representation of the source sequence), which
 enters through the cross-attention sublayers described above.
 
 \section{Comparing the Three Architectures}
@@ -795,13 +793,13 @@ Recent trends strongly favor decoder-only architectures for large language model
 
 \textbf{Task Versatility:} With appropriate prompting, decoder-only models can perform classification, extraction, and transformation tasks by framing them as text completion.
 
-\textbf{Scaling Efficiency:} Decoder-only models scale more predictably and achieve better performance per parameter.
+\textbf{Well-Studied Scaling:} The best-known scaling studies, including Kaplan et al.~\cite{kaplan2020scaling} and Chinchilla~\cite{hoffmann2022training}, were carried out on decoder-only models, so how these models behave as they grow is well mapped.
 
 \textbf{Generation Efficiency:} KV caching allows efficient generation by reusing computed key-value pairs for previous tokens.
 
 \textbf{Simplicity:} A single architecture handles all tasks, simplifying training, deployment, and maintenance.
 
-\textbf{In-Context Learning:} Large decoder-only models can learn new tasks from examples in the prompt without fine-tuning, a capability not anticipated but empirically observed.
+\textbf{In-Context Learning:} Large decoder-only models can learn new tasks from examples in the prompt without fine-tuning, a capability demonstrated at scale with GPT-3~\cite{brown2020gpt3}.
 
 
 
@@ -813,7 +811,7 @@ scale have driven a sustained wave of innovation around it. These innovations
 share a common tension: every improvement to model capability tends to
 increase computational cost, memory consumption, or both, while practical
 deployment imposes hard constraints on all three. The subsections below trace
-how the field has responded to this tension---first by making the core
+how the field has responded to this tension: first by making the core
 mechanisms of attention more efficient, then by rethinking how expert capacity
 is allocated across a model, and finally by extending the architecture to
 handle multiple modalities natively. Taken together, they represent not a
@@ -826,7 +824,7 @@ departure from the transformer but a maturing of it.
 Attention, as defined in Section~\ref{sec:multi-head-attention}, requires computing the
 full $N \times N$ matrix of dot products between queries and keys, where $N$
 is the sequence length. The memory required to store this matrix grows
-quadratically with $N$, and---crucially---the intermediate results must be
+quadratically with $N$, and, crucially, the intermediate results must be
 written to and read from GPU high-bandwidth memory (HBM) at every step of the
 computation. For long sequences this memory traffic, not arithmetic, becomes
 the dominant cost.
@@ -837,7 +835,7 @@ without ever materializing the complete $N \times N$ matrix. As illustrated in
 Figure~\ref{fig:flash_attn_algo}, the algorithm tiles the query and key-value
 matrices into blocks that fit in the GPU's fast on-chip memory (SRAM),
 computes attention block by block, and maintains running
-statistics---the maximum logit and the log-sum-exp accumulator---that allow
+statistics (the maximum logit and the running sum of exponentials) that allow
 the softmax to be corrected as each new block is processed. The attention
 output is accumulated directly, and the large intermediate matrix is never
 written to HBM. This reduces memory usage from $O(N^2)$ to $O(N)$ in the
@@ -854,12 +852,14 @@ algorithmic advance: \emph{producer-consumer asynchrony}. On hardware that
 supports independent execution of data movement and matrix computation,
 FlashAttention-3 assigns separate computational threads to loading the next
 tile and computing attention on the current tile, so the two operations
-overlap in time. It also interleaves the softmax rescaling---a relatively
-cheap elementwise operation---with the subsequent block matrix multiply,
-further hiding its latency. Together these changes yield roughly 1.5--2$\times$
-additional speedup over FlashAttention-2 on recent hardware, while maintaining
-exact numerical equivalence. Support for FP8 low-precision arithmetic, with
-carefully managed quantisation error, pushes throughput higher still.
+overlap in time. It also interleaves the softmax rescaling (a relatively
+cheap elementwise operation) with the subsequent block matrix multiply,
+further hiding its latency. Together these changes yield a 1.5--2.0$\times$ speedup over
+FlashAttention-2 on NVIDIA H100 GPUs, reaching up to 740 TFLOPs/s in FP16,
+while still computing exact attention rather than an
+approximation~\cite{shah2024flashattention3}. Support for FP8 low-precision
+arithmetic, with carefully managed quantisation error, pushes throughput close
+to 1.2 PFLOPs/s.
 
 The practical impact of the FlashAttention line of work has been significant:
 it enabled training and inference on sequence lengths that were previously
@@ -896,8 +896,8 @@ dramatically shrinking the cache but at the cost of representational capacity.
 GQA interpolates: the $n_h$ query heads are divided into $G$ groups, and all
 heads within a group share one K and one V projection, as shown in
 Figure~\ref{fig:gqa}. The KV cache scales as $O(G \cdot L)$ rather than
-$O(n_h \cdot L)$, and empirically a small number of groups (often 4--8)
-recovers nearly all of MHA's quality while reducing cache size by a factor of
+$O(n_h \cdot L)$, and uptrained GQA models reach quality close to MHA with
+speed comparable to MQA~\cite{ainslie2023gqa}, while reducing cache size by a factor of
 $n_h / G$.
 
 \begin{figure}[htbp]
@@ -940,11 +940,13 @@ time, keys and values are reconstructed:
 \end{equation}
 
 Only $\mathbf{c}_t^{KV}$ is stored in the cache; the up-projections
-$\mathbf{W}^{UK}$ and $\mathbf{W}^{UV}$ are shared model parameters. This
-reduces the KV cache footprint by a factor of approximately $d_h n_h / d_c$
-compared to standard MHA---in practice more than $90\%$---while retaining the
-full expressiveness of multi-head attention because the up-projections can
-reconstruct distinct K and V matrices for each head. Positional information
+$\mathbf{W}^{UK}$ and $\mathbf{W}^{UV}$ are shared model parameters. Standard
+MHA caches both a key and a value for every head, $2 d_h n_h$ numbers per
+token, so caching $\mathbf{c}_t^{KV}$ instead shrinks the KV cache by a factor
+of roughly $2 d_h n_h / d_c$. DeepSeek-V2 reports a KV cache 93.3\% smaller
+than that of its predecessor, DeepSeek 67B~\cite{deepseekai2024deepseekv2}.
+Multi-head expressiveness is retained because the up-projections reconstruct
+distinct K and V matrices for each head. Positional information
 is handled via a decoupled rotary embedding applied to a separate set of query
 and key projections, so that the compressed latent itself does not depend on
 absolute position and can be cached without modification.
@@ -952,11 +954,13 @@ absolute position and can be cached without modification.
 GQA and MLA represent successive points on a design frontier: GQA reduces the
 number of KV heads while keeping full-rank representations; MLA keeps a single
 latent per token while recovering full-rank representations at query time. Both
-are motivated by the same constraint---memory bandwidth at inference---and both
-are exact rather than approximate.
+are motivated by the same constraint, memory bandwidth at inference. Both still
+attend to every previous token; unlike sparse or approximate attention methods,
+they change what is cached, not which tokens are attended to.
 
 % ------------------------------------------------------------
 \subsection{Rotary Position Embeddings (RoPE)}
+\label{sec:rope}
 % ------------------------------------------------------------
  
 The transformer's self-attention mechanism is permutation-invariant: it treats
@@ -1022,7 +1026,7 @@ $\theta_{base}$ (commonly set to $10{,}000$):
 This produces a spectrum of rotation speeds. The first pair ($i=0$) rotates
 fastest, completing a full revolution in $2\pi / \theta_0 = 2\pi$ positions.
 The last pair ($i = d/2 - 1$) rotates extremely slowly, completing a
-revolution only after $\theta_{base}^{} \cdot 2\pi$ positions. Fast-rotating
+revolution only after roughly $2\pi \cdot \theta_{base}$ positions. Fast-rotating
 dimensions therefore encode fine-grained, short-range positional distinctions;
 slow-rotating dimensions encode coarse, long-range structure. 
  
@@ -1090,16 +1094,18 @@ $s > 1$, effectively compressing a longer sequence into the angular range the
 model was trained on. Naive uniform rescaling of all frequencies degrades
 quality because the fast-rotating dimensions, which encode short-range
 structure, are most sensitive to frequency changes. More refined approaches
-apply different rescaling factors to different frequency bands---rescaling the
+apply different rescaling factors to different frequency bands, rescaling the
 slow-rotating dimensions more aggressively, since these are the ones that
 encounter out-of-distribution angles at long range, while leaving the
-fast-rotating dimensions closer to their original frequencies. This selective
-rescaling has enabled models trained on sequences of $4{,}096$ tokens to
-operate effectively at $128{,}000$ tokens or more without full retraining on
-long-context data.
+fast-rotating dimensions closer to their original frequencies. Combined with a short fine-tuning run, far smaller than
+the original pretraining, this kind of selective rescaling lets models work at
+context lengths much longer than they were pretrained on. YaRN, for example,
+extends Llama models this way using 10 times fewer tokens and 2.5 times fewer
+training steps than earlier methods~\cite{peng2023yarn}.
  
 RoPE has become the standard positional encoding for decoder-only language
-models, adopted in virtually every major open-weight model released since 2023.
+models and is used by most widely used open-weight models, including the
+Llama family~\cite{grattafiori2024llama3}.
 Its dominance reflects the combination of three properties that learned absolute embeddings do not provide:
 computational simplicity (no additional parameters, negligible overhead),
 exact relative-position encoding (the relative-position property holds exactly
@@ -1130,16 +1136,17 @@ The key idea is to replace the dense feedforward sublayer in each transformer
 block with a set of $E$ parallel expert networks, each with the same
 architecture as the original feedforward layer, together with a learned
 \emph{router} that selects which experts to activate for each input token.
-Only the top-$K$ experts (typically $K = 1$ or $K = 2$) are activated per
-token, so the computation per token scales with $K$ rather than $E$. The
+Only the top-$K$ experts are activated per token (one in the Switch
+Transformer~\cite{fedus2022switch}, two in Mixtral~\cite{jiang2024mixtral}), so the computation per token scales with $K$ rather than $E$. The
 total number of parameters scales with $E$, enabling a much larger effective
 model capacity for a given computational budget.
 
 Formally, let $\mathbf{x}$ be the input to an MoE layer and let $f_i(\cdot)$
-denote expert $i$. The router computes a score for each expert:
+denote expert $i$. The router has a learned weight vector $\mathbf{w}_i$ for each expert and
+computes one score per expert:
 
 \begin{equation}
-s_i = \mathbf{w}_r^\top \mathbf{x}
+s_i = \mathbf{w}_i^\top \mathbf{x}, \qquad i = 1, \ldots, E
 \end{equation}
 
 and the top-$K$ experts are selected by their scores. The layer output is a
@@ -1150,9 +1157,10 @@ weighted sum over the selected experts:
 = \sum_{i \in \text{Top-}K} \frac{e^{s_i}}{\sum_{j \in \text{Top-}K} e^{s_j}} f_i(\mathbf{x})
 \end{equation}
 
-Two conceptual advances have refined this picture further. The first concerns
+Two conceptual advances, both introduced in the DeepSeek line of models, have
+refined this picture further. The first concerns
 \textbf{expert granularity}. Standard MoE uses a small number of large
-experts. An alternative is to use many small experts---increasing $E$ while
+experts. An alternative is to use many small experts, increasing $E$ while
 reducing each expert's hidden dimension proportionally, so that total parameter
 count and per-token FLOPs remain fixed. Fine-grained experts encourage stronger
 knowledge decomposition: each expert specialises in a narrower domain, and the
@@ -1160,11 +1168,13 @@ router can activate a more precise combination of capabilities for each token.
 Alongside fine-grained routed experts, a small number of \emph{shared experts}
 are activated for every token regardless of routing, handling common linguistic
 patterns that appear across all contexts. This reduces redundancy among routed
-experts and allows them to specialise more aggressively.
+experts and allows them to specialise more aggressively. In DeepSeekMoE, which
+introduced both ideas, a 2B-parameter model matched a conventional MoE model
+with 1.5 times as much expert computation~\cite{dai2024deepseekmoe}.
 
 The second advance concerns \textbf{load balancing}. If the router consistently
-sends most tokens to a small subset of experts---a failure mode known as routing
-collapse---the computational advantage of MoE is lost: some experts are
+sends most tokens to a small subset of experts (a failure mode known as routing
+collapse), the computational advantage of MoE is lost: some experts are
 overloaded while most sit idle. Conventional solutions add an auxiliary
 loss to the training objective that penalises unequal expert utilisation.
 However, this loss interferes with the primary language modelling objective and
@@ -1172,28 +1182,31 @@ can degrade model quality when weighted too heavily. An alternative approach
 introduces a small per-expert bias term that is updated dynamically based on
 observed load, without contributing to the gradient of the primary loss.
 Overloaded experts receive a bias that makes them slightly less likely to be
-selected; underloaded experts receive a bias in the opposite direction. Load
-balance is maintained throughout training with no sacrifice to model
-performance.
+selected; underloaded experts receive a bias in the opposite direction. Its authors report both better
+model quality and better load balance than with an auxiliary
+loss~\cite{wang2024lossfree}, and DeepSeek-V3 adopted it for
+training~\cite{deepseek2024v3}.
 
-Together, these developments have established MoE not as an experimental
-variant but as a mainstream architecture for frontier models: fine-grained
+Together, these developments have made MoE a mainstream architecture for
+large open-weight models. DeepSeek-V3 activates 37B of its 671B parameters for
+each token~\cite{deepseek2024v3}, and Kimi K2 activates 32B of its 1 trillion
+parameters~\cite{kimi2025k2}: fine-grained
 expert decomposition improves specialisation; shared experts handle common
 knowledge; dynamic bias-based load balancing maintains efficiency without
 quality penalties.
 
 % ------------------------------------------------------------
 \subsection{Multimodal Architectural Innovations}
+\label{sec:multimodal}
 % ------------------------------------------------------------
 
 The sections above describe innovations that apply within a single modality.
 As language models have been extended to process images, audio, and video
 alongside text, new architectural questions have arisen that do not have
-analogues in unimodal settings. This subsection traces the evolution of
-multimodal architectures, from early approaches that bridged separately
-pretrained vision and language components, to the emerging consensus around
-unified tokenization that treats all modalities as first-class inputs to a
-single autoregressive backbone.
+analogues in unimodal settings. This subsection describes the main multimodal
+designs: approaches that bridge a pretrained vision encoder and a language
+model, and unified tokenization, which turns every modality into discrete
+tokens for a single autoregressive backbone.
 
 \subsubsection*{The Modality Bridging Problem}
 
@@ -1212,9 +1225,10 @@ This observation motivated a class of \emph{connector} architectures that
 compress the visual token sequence before it reaches the language model.
 
 \textbf{Query-based compression.} A small set of $Q$ learnable query
-vectors---independent of the image---attends to the patch embeddings via
+vectors, independent of the image, attends to the patch embeddings via
 cross-attention to produce a fixed-size representation of $Q$ vectors,
-regardless of image resolution:
+regardless of image resolution. BLIP-2's Querying Transformer is an example of this
+design~\cite{li2023blip2}:
 
 \begin{equation}
 \mathbf{V}_{compressed} = \text{CrossAttention}(\mathbf{Q}_{learned},\,
@@ -1227,8 +1241,9 @@ by the language model from image resolution, at the cost of potentially
 discarding fine-grained spatial detail. 
 
 \textbf{Cross-attention injection.} Rather than converting visual features
-into tokens, visual information is injected into the language model at every
-layer via additional cross-attention sublayers. At each transformer layer,
+into tokens, visual information is injected into the language model through
+additional cross-attention sublayers interleaved with its layers, as in
+Flamingo~\cite{alayrac2022flamingo}. At each transformer layer,
 text representations form the queries; patch embeddings form the keys and
 values. No visual tokens enter the text sequence at all; instead, the model
 develops its visual grounding gradually across layers. The trade-off is the opposite of query-based
@@ -1236,45 +1251,54 @@ compression: all spatial detail is preserved in the keys and values, but the
 additional cross-attention sublayers increase per-layer compute and require
 new parameters to be trained.
 
-These approaches represent different points on a common trade-off curve
-between visual fidelity, context length consumed, and parameter efficiency.
-They dominated multimodal model design from 2022 through 2024.
+These approaches, together with simple concatenation, represent different
+points on a common trade-off curve between visual fidelity, context length
+consumed, and parameter efficiency.
 
 \subsubsection*{Unified Tokenization}
 
 The connector approaches above share a structural assumption: vision and
-language are processed by separate components that are then bridged. This
-assumption is increasingly being dissolved by \emph{unified tokenization},
-the approach toward which the field is converging as of 2025--2026.
+language are processed by separate components that are then bridged. An
+alternative, \emph{unified tokenization} (also called early fusion), removes
+this separation. Chameleon is a prominent example: a single model that both
+understands and generates arbitrary mixtures of images and
+text~\cite{chameleon2024}. Many leading multimodal models, such as
+Qwen2-VL~\cite{wang2024qwen2vl}, still feed continuous vision-encoder outputs
+into the language model, so both designs are in active use.
 
 The central idea is to apply a \emph{discrete visual tokenizer} to images,
 converting them into sequences of integer indices drawn from a learned
-codebook---exactly analogous to how a text tokenizer converts a string into
+codebook, exactly analogous to how a text tokenizer converts a string into
 a sequence of token IDs. The language model then processes a single sequence
 of tokens, some drawn from the text vocabulary and some from the visual
 vocabulary, under a standard next-token prediction objective.
 
-Discretization is achieved via \emph{vector quantization}. A continuous patch
-embedding $\mathbf{z} \in \mathbb{R}^h$ is mapped to the nearest entry in a
-learned codebook $\mathcal{C} = \{\mathbf{e}_1, \ldots, \mathbf{e}_K\}$:
+Discretization is achieved via \emph{vector quantization}, as in the
+VQ-VAE~\cite{vandenoord2017vqvae}. An image encoder produces a continuous
+embedding $\mathbf{z}$ for each patch, which is mapped to the nearest entry in a
+learned codebook $\mathcal{C} = \{\mathbf{e}_1, \ldots, \mathbf{e}_{|\mathcal{C}|}\}$:
 
 \begin{equation}
 \hat{\mathbf{z}} = \mathbf{e}_{k^*}, \qquad
 k^* = \arg\min_k \|\mathbf{z} - \mathbf{e}_k\|_2
 \end{equation}
 
-The codebook is learned end-to-end using a combination of a commitment loss,
-which encourages the encoder output $\mathbf{z}$ to stay close to codebook
-entries, and a straight-through gradient estimator, which allows gradients to
-flow through the non-differentiable argmin operation during training:
+The tokenizer is trained as an autoencoder: a decoder must reconstruct the
+image from the quantized embeddings $\hat{\mathbf{z}}$. Because the argmin is
+not differentiable, a straight-through estimator copies the decoder's gradient
+from $\hat{\mathbf{z}}$ directly to $\mathbf{z}$. Two additional terms train
+the codebook and keep the encoder's outputs close to it:
 
 \begin{equation}
-\mathcal{L}_{VQ} = \|\mathbf{z} - \text{sg}[\hat{\mathbf{z}}]\|_2^2
-                 + \beta \|\text{sg}[\mathbf{z}] - \hat{\mathbf{z}}\|_2^2
+\mathcal{L}_{VQ} = \|\text{sg}[\mathbf{z}] - \hat{\mathbf{z}}\|_2^2
+                 + \beta \|\mathbf{z} - \text{sg}[\hat{\mathbf{z}}]\|_2^2
 \end{equation}
 
-where $\text{sg}[\cdot]$ denotes the stop-gradient operator and $\beta$
-is a commitment cost weighting. The codebook index $k^*$ is the visual token;
+where $\text{sg}[\cdot]$ denotes the stop-gradient operator. The first term
+moves the chosen codebook entry toward the encoder output; the second, the
+\emph{commitment loss} weighted by $\beta$, keeps the encoder output close to
+its codebook entry. The full tokenizer loss adds these terms to the
+reconstruction loss. The codebook index $k^*$ is the visual token;
 the model learns to associate these indices with semantic content through
 training on large image-text corpora.
 
@@ -1292,19 +1316,20 @@ a single joint distribution over both vocabularies, enabling it to both
 understand and generate image content within the same autoregressive framework.
 
 The key advantage of unified tokenization over connector-based approaches is
-architectural simplicity: there is no separate vision encoder, no connector
-module, and no special-casing for visual inputs in the forward pass. The
+architectural simplicity: the image tokenizer runs once, before the language
+model, and the language model itself needs no connector module and no
+special-casing for visual inputs in the forward pass. The
 language model backbone is unchanged; only the input representation and output
-vocabulary are extended. This simplicity has practical consequences---training
+vocabulary are extended. This simplicity has practical consequences (training
 stability, scaling behavior, and deployment are all governed by the same
-principles as pure language models---and conceptual ones: the model treats
+principles as pure language models) and conceptual ones: the model treats
 perceiving an image and generating an image as symmetric operations over the
 same discrete token space.
 
 The principal cost of unified tokenization is lossy compression: the argmin
 quantization step is a bottleneck that discards information that does not fit
-the codebook. This introduces a fidelity ceiling that does not exist in
-connector-based approaches, where the patch embeddings are continuous and lossless.
+the codebook. This introduces a fidelity ceiling that connector-based approaches avoid,
+because their patch embeddings are continuous and never quantized.
 Research on larger codebooks, hierarchical quantization, and residual vector
 quantization is actively reducing this gap.
 
@@ -1319,17 +1344,17 @@ relationship between a spoken word and the video frame it accompanies is a
 cross-modal temporal alignment.
 
 \textbf{Two-dimensional RoPE.} For image patches, the rotation angles in RoPE
-are computed from two position indices---row $r$ and column $c$---rather than
+are computed from two position indices (row $r$ and column $c$) rather than
 one. The query and key vector subspaces are partitioned into two halves: one
 half is rotated according to the row position, the other according to the
 column position. The resulting dot product between a query at $(r_1, c_1)$ and
-a key at $(r_2, c_2)$ depends on the relative offsets $(r_1 - r_2)$ and
-$(c_1 - c_2)$ independently:
+a key at $(r_2, c_2)$ depends only on the relative offsets $(r_2 - r_1)$ and
+$(c_2 - c_1)$, matching the sign convention of the one-dimensional case:
 
 \begin{equation}
 \left(\mathbf{R}_{r_1,c_1}\, \mathbf{q}\right)^\top
 \left(\mathbf{R}_{r_2,c_2}\, \mathbf{k}\right)
-= \mathbf{q}^\top \mathbf{R}_{r_1-r_2,\,c_1-c_2}\, \mathbf{k}
+= \mathbf{q}^\top \mathbf{R}_{r_2-r_1,\,c_2-c_1}\, \mathbf{k}
 \end{equation}
 
 This preserves the relative-position property of standard RoPE while
@@ -1337,8 +1362,8 @@ encoding spatial layout, so the model can learn that the patch at row 5,
 column 3 is spatially related to the patch at row 6, column 3 in the same
 way regardless of where in the context window these patches appear.
 
-\textbf{Temporal RoPE.} For video, a third index---frame number $f$---is
-added. Each token's position triple $(r, c, f)$ generates a rotation that
+\textbf{Temporal RoPE.} For video, a third index, the frame number $f$, is
+added, as in the Multimodal RoPE (M-RoPE) of Qwen2-VL~\cite{wang2024qwen2vl}. Each token's position triple $(r, c, f)$ generates a rotation that
 factorizes across the three dimensions, so that spatial proximity within a
 frame and temporal proximity across frames are encoded independently and
 can both influence attention patterns.
@@ -1349,9 +1374,11 @@ indices that reflect their temporal alignment. A spoken word and the video
 frame during which it is spoken receive the same temporal index $f$, so that
 the model's relative-position encoding places them close together in the
 temporal dimension regardless of their positions in the flattened token
-sequence. This time-aligned positional encoding enables the model to learn
-audio-visual correspondences---associating a spoken phoneme with the
-corresponding lip movement, or a sound event with its visual cause---as a
+sequence. Qwen2.5-Omni's Time-aligned Multimodal RoPE (TMRoPE) follows this idea to
+synchronize the timestamps of audio and video inputs~\cite{xu2025qwen25omni}.
+Time-aligned positional encoding enables the model to learn
+audio-visual correspondences (associating a spoken phoneme with the
+corresponding lip movement, or a sound event with its visual cause) as a
 natural consequence of position encoding rather than as a separately trained
 alignment objective.
 
@@ -1373,7 +1400,7 @@ Several key insights emerge:
 
 \textbf{Architecture determines capability:} The choice between encoder, decoder, and encoder-decoder architectures fundamentally shapes what tasks the model can perform and how efficiently.
 
-\textbf{Scale matters:} Transformers benefit from scale in parameters, data, and compute, with larger models consistently outperforming smaller ones when properly trained.
+\textbf{Scale matters:} Transformers benefit from scale in parameters, data, and compute. For a fixed compute budget, the best results come from balancing model size against the amount of training data, as Chapter~\ref{ch:pretraining} explains.
 
 \textbf{Simplicity has value:} The trend toward decoder-only architectures reflects the recognition that simpler, unified architectures can be more effective and practical than specialized designs.
 
