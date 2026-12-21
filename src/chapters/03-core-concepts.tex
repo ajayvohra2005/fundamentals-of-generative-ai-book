@@ -5,8 +5,8 @@
 
 Generative AI represents a fundamental shift in how we think about artificial
 intelligence. Rather than simply analyzing or classifying existing data,
-generative models create new content --- text, images, video, molecular
-structures, and more. Understanding what it means to ``generate'' requires
+generative models create new content (text, images, video, molecular
+structures, and more). Understanding what it means to ``generate'' requires
 grasping several interconnected concepts: the mathematical representation of
 outputs, the probabilistic nature of generation, the role of conditioning
 information, and the relationship between training data and learned
@@ -16,12 +16,12 @@ This chapter establishes the conceptual foundations that underlie all generative
 AI systems. We explore what these systems generate, what generation means
 mathematically, how conditioning enables controlled generation, and how training
 datasets allow models to approximate unknown data distributions. These concepts
-apply universally across modalities --- whether generating text, photorealistic
+apply universally across modalities, whether generating text, photorealistic
 images, or novel protein structures.
 
 A key theme is that the mathematics of generation has deep historical roots.
-Long before neural networks, researchers discovered that sequences of symbols ---
-letters, words, musical notes --- obey statistical regularities that can be
+Long before neural networks, researchers discovered that sequences of symbols
+(letters, words, musical notes) obey statistical regularities that can be
 captured with probability theory. Following that lineage from its origins to
 modern large-scale models reveals not just how generative AI works, but why it
 works the way it does.
@@ -40,7 +40,7 @@ generative AI effectively and reasoning clearly about its capabilities and limit
 
 At its core, generative AI produces structured data represented as vectors or
 tensors of numbers. While the semantic content varies dramatically across
-modalities --- a poem, a portrait, a protein --- the mathematical representation
+modalities (a poem, a portrait, a protein), the mathematical representation
 follows a common pattern: a $d$-dimensional vector $\mathbf{z}$ of values.
 
 For most modalities, this output vector contains real numbers:
@@ -53,7 +53,7 @@ The dimension $d$ depends on the modality and the specific task, ranging from
 hundreds for short text sequences to millions for high-resolution images. We use
 $\mathbf{z}$ throughout this chapter as a general placeholder for any generated
 output regardless of modality. Later chapters introduce modality-specific
-notation where greater precision is needed --- for example, when discussing
+notation where greater precision is needed. For example, when discussing
 language models, individual tokens drawn from a vocabulary are written as
 $v_i \in \mathcal{V}$ rather than the generic $z_i$.
 
@@ -63,15 +63,15 @@ $v_i \in \mathcal{V}$ rather than the generic $z_i$.
     \caption{Generative AI outputs across modalities. In every case the output
     is a structured vector or tensor of numbers: integer token IDs for text,
     real-valued pixel intensities for images, $(x, y, z)$ atomic coordinates
-    for molecules. The dimension $d$ varies from thousands (text) to millions
-    (images) to tens of millions (video).}
+    for molecules. The dimension $d$ varies from hundreds or thousands (text) to
+    millions (images) to tens of millions (video).}
     \label{fig:output_modalities}
 \end{figure}
 
 \subsection{Text Generation}
 
 For text generation, the output has a special structure. Text consists of
-discrete tokens --- words, subwords, or characters --- drawn from a finite
+discrete tokens (words, subwords, or characters) drawn from a finite
 vocabulary. A language model generates a sequence of token identifiers, making
 the output a vector of natural numbers:
 
@@ -80,15 +80,17 @@ the output a vector of natural numbers:
 \end{equation}
 
 Here $d$ represents the number of generated tokens. Each element $z_i$ is an
-integer indexing into the model's vocabulary (typically 32,000 to 100,000 tokens
-for modern language models).
+integer indexing into the model's vocabulary. Vocabulary sizes have grown over
+time: the tokenizer used by GPT-2 has about 50,000 tokens, the one used by
+GPT-4 about 100,000, and the one used by GPT-4o about 200,000~\cite{openai2023tiktoken}.
 
 \textbf{Example:} Consider generating the sentence ``The cat sat on the mat.''
-A tokenizer might represent this as token IDs $[450, 2472, 3332, 319, 262,
-2603]$, making $d = 6$. The model generates this sequence one token at a time,
-predicting each token based on all previous tokens.
+The GPT-2 tokenizer splits it into seven tokens, one for each word and one for
+the final period, with token IDs $[464, 3797, 3332, 319, 262, 2603, 13]$, so
+$d = 7$. The model generates this sequence one token at a time, predicting
+each token based on all previous tokens.
 
-The dimension $d$ is variable --- it represents the length of the generated
+The dimension $d$ is variable: it represents the length of the generated
 text, which can range from a single token to thousands of tokens for long-form
 content. Modern language models use special tokens to mark sequence boundaries:
 a beginning-of-sequence token and an end-of-sequence token that signals
@@ -109,8 +111,8 @@ d = H \times W \times 3
 normalized to $[0, 1]$ or $[-1, 1]$.
 
 Modern image generation models often work in a compressed \emph{latent space}
-of much lower dimension --- for instance $64 \times 64 \times 4 = 16{,}384$
-values for a $512 \times 512$ image --- and use a learned decoder to expand the
+of much lower dimension (for instance $64 \times 64 \times 4 = 16{,}384$
+values for a $512 \times 512$ image) and use a learned decoder to expand the
 latent representation back to full resolution. This compression makes generation
 computationally tractable while preserving semantic content.
 
@@ -139,13 +141,14 @@ represented by three coordinates $(x, y, z)$, giving:
 d = N \times 3
 \end{equation}
 
-\textbf{Example:} A small protein with 100 amino acids might have roughly 1,000
-heavy atoms, yielding $d = 3{,}000$ coordinates. Beyond atomic positions,
+\textbf{Example:} A small protein with 100 amino acids has roughly 800 heavy
+(non-hydrogen) atoms, about eight per amino acid, yielding $d \approx 2{,}400$
+coordinates. Beyond atomic positions,
 molecular generation may include atom types (carbon, nitrogen, oxygen), bond
 information, and conformational details. Crucially, generated structures must
-satisfy physical constraints --- atoms cannot overlap, bond lengths and angles
+satisfy physical constraints: atoms cannot overlap, bond lengths and angles
 must be chemically realistic, and the overall structure should be energetically
-stable --- making validity a hard requirement rather than a soft aesthetic
+stable. This makes validity a hard requirement rather than a soft aesthetic
 preference.
 
 \section{What Does It Mean to Generate?}
@@ -162,14 +165,21 @@ $\mathbf{z}$ from a data probability distribution $p_{data}$:
 \end{equation}
 
 The notation ``$\sim$'' means ``is sampled from'' or ``is drawn from'' the
-distribution. To understand why this probabilistic framing is the right one ---
-and where it comes from --- it helps to trace the idea to its origins.
+distribution. To understand why this probabilistic framing is the right one,
+and where it comes from, it helps to trace the idea to its origins.
 
 \subsection{The Statistical Origins of Generation: Markov and Shannon}
 
 \subsubsection*{Markov and the Chain of Probability}
 
-In 1913, the Russian mathematician Andrei Markov undertook a painstaking
+In 1906, the Russian mathematician Andrei Markov published the first paper on
+what we now call \emph{Markov chains}: sequences of random variables in which
+each value depends on the one before it. He was answering the mathematician
+Pavel Nekrasov, who had claimed that the law of large numbers holds only for
+independent events; Markov showed that it also holds for such dependent
+chains~\cite{hayes2013first}.
+
+In 1913, Markov applied the idea to language. He undertook a painstaking
 analysis of Alexander Pushkin's novel-in-verse \textit{Eugene Onegin}. Working
 entirely by hand, Markov laboriously counted the transitions between vowels and
 consonants across roughly 20,000 successive letters of the text~\cite{markov1913}. His
@@ -185,11 +195,11 @@ was already a vowel. This dependency could be captured precisely by a
 \emph{conditional probability}: the probability of the next symbol given the
 current one.
 
-What Markov had discovered --- and proved rigorously --- was that a sequence
-of symbols could be modeled as a chain of conditional probabilities, where each
-step depends on the previous state. We now call these \emph{Markov chains}.
-The key equation is simple: if $z_i$ denotes the $i$-th symbol in a sequence,
-then the probability of the next symbol depends only on the current one:
+Markov's analysis showed that a sequence of symbols could be modeled as a
+chain of conditional probabilities, where each step depends on the previous
+state. The key equation is simple: if $z_i$ denotes the $i$-th symbol in a
+sequence of length $T$, then the probability of the next symbol depends only
+on the current one:
 
 \begin{equation}
 p(z_{i+1} \mid z_1, z_2, \ldots, z_i) = p(z_{i+1} \mid z_i)
@@ -216,7 +226,7 @@ p(\mathbf{z}) = p(z_1) \prod_{i=1}^{T-1} p(z_{i+1} \mid z_i)
 \end{figure}
 
 Markov's insight was profound but limited. The Markov property assumes that
-only the immediately preceding symbol matters --- a strong simplification that
+only the immediately preceding symbol matters, a strong simplification that
 fails to capture longer-range structure in language. In English, whether a
 sentence ends with a period or a question mark depends on words from much
 earlier in the sentence, not just the immediately preceding word.
@@ -244,14 +254,15 @@ H = -\sum_{v \in \mathcal{V}} p(v) \log_2 p(v)
 Entropy is measured in bits when the logarithm is base 2. A fair coin has
 entropy of 1 bit (maximum uncertainty for a binary choice). English text has
 far less than the maximum possible entropy because the language is highly
-redundant --- knowing the preceding letters sharply constrains what comes next.
+redundant: knowing the preceding letters sharply constrains what comes next.
 
-To estimate the entropy of English, Shannon ran a now-famous experiment. He
-asked human subjects to guess the next letter in a passage of text, recording
-how many guesses it took them to get it right. When subjects had seen the
-preceding context, they could often guess correctly on the first try ---
-demonstrating that the conditional probability of the next letter given the
-context is very high for predictable letters, and lower for surprising ones.
+To estimate the entropy of English, Shannon ran a now-famous experiment,
+published in 1951~\cite{shannon1951prediction}. He asked human subjects to
+guess the next letter in a passage of text, recording how many guesses it took
+them to get it right. When subjects had seen the preceding context, they could
+often guess correctly on the first try. This demonstrated that the conditional
+probability of the next letter given the context is very high for predictable
+letters, and lower for surprising ones.
 Shannon estimated the entropy of English at roughly 0.6 to 1.3 bits per letter,
 far below the 4.7 bits that would result if all 27 symbols (26 letters plus
 space) were equally likely.
@@ -269,28 +280,31 @@ space) were equally likely.
     \label{fig:shannon_prediction}
 \end{figure}
 
-What Shannon gave us, beyond entropy, was a rigorous mathematical framework
-for conditional probability in language. The probability of any text sequence
-factorizes as:
+What Shannon gave us, beyond entropy, was a way to treat language as a
+statistical source. In his 1948 paper he modeled English text as generated by
+a Markov process in which each letter depends statistically on the letters
+before it~\cite{shannon1948}. Taken to its limit, with each symbol allowed to
+depend on \emph{all} the symbols before it, this view leads to an exact
+description of a sequence's probability:
 
 \begin{equation}
 p(\mathbf{z}) = \prod_{i=1}^{T} p(z_i \mid z_1, z_2, \ldots, z_{i-1})
 \end{equation}
 
 This is the \emph{chain rule of probability} applied to sequences. Unlike
-Markov's assumption, this factorization is exact --- it makes no approximation.
+Markov's assumption, this factorization is exact: it makes no approximation.
 The challenge is that computing $p(z_i \mid z_1, \ldots, z_{i-1})$ requires
 conditioning on an arbitrarily long history, which becomes intractable as
-sequences grow long. Shannon acknowledged this difficulty and proposed
-approximate methods, but the computational tools to solve it at scale did not
-yet exist.
+sequences grow long. Shannon's own approximations conditioned on only a few
+preceding symbols, and the computational tools to go further did not yet
+exist.
 
 \subsubsection*{The Bridge to Modern Generative Models}
 
 Markov showed that sequences could be modeled with conditional probabilities.
 Shannon showed that language has a measurable statistical structure and that
 conditional probability is the right mathematical language for capturing it.
-Both were limited by the computational constraints of their era --- Markov by
+Both were limited by the computational constraints of their era: Markov by
 hand computation, Shannon by the early state of digital computing.
 
 Modern generative AI is, in a deep sense, the resolution of the problem both
@@ -301,12 +315,15 @@ classes, a modern language model learns billions of parameters that encode
 conditional distributions over tens of thousands of vocabulary items given
 contexts of thousands of tokens. Where Shannon estimated entropy from human
 guessing experiments, modern models minimize cross-entropy loss over trillions
-of tokens of training data, directly optimizing the quantity Shannon defined.
+of tokens of training data. Cross-entropy (Section~\ref{sec:cross-entropy})
+builds directly on Shannon's entropy: a model's cross-entropy on real text is
+an upper bound on the entropy of the text itself, and the bound gets tighter
+as the model gets better.
 
-The mathematical form of the objective has not changed since Shannon wrote it
-down. What has changed is the capacity to approximate it --- from two-state
-Markov chains, through n-gram language models, to the transformer-based
-architectures described in Chapter~4.
+The underlying goal, predicting the next symbol from what came before, has not
+changed since Markov and Shannon. What has changed is the capacity to pursue
+it: from two-state Markov chains, through n-gram language models, to the
+transformer-based architectures described in Chapter~\ref{ch:architectures}.
 
 \subsection{The Unknown Data Distribution}
 
@@ -317,15 +334,15 @@ defined implicitly by what exists or what is meaningful:
 
 \textbf{Text:} $p_{data}$ represents the distribution over all text that is
 grammatical, factual, stylistically coherent, or otherwise meaningful by human
-standards --- encompassing books, articles, code, conversations, and creative
+standards, encompassing books, articles, code, conversations, and creative
 writing in all their variety.
 
 \textbf{Images:} $p_{data}$ represents all images that humans would recognize
-as coherent --- photographs of the real world, artistic creations, scientific
+as coherent: photographs of the real world, artistic creations, scientific
 visualizations, and everything in between.
 
 \textbf{Molecular structures:} $p_{data}$ represents all molecular
-configurations admissible by the laws of physics and chemistry --- structures
+configurations admissible by the laws of physics and chemistry: structures
 that are stable, energetically favorable, and chemically relevant.
 
 The unknown nature of $p_{data}$ is what makes generative AI both challenging
@@ -343,15 +360,16 @@ When we sample from $p_{data}$ without any additional constraints, we perform
 
 Unconditional generation produces outputs that are typical of the data
 distribution but not directed toward any particular goal. Early generative
-models often focused on unconditional generation --- demonstrating that a model
-had learned the distribution --- before conditional generation became the
+models often focused on unconditional generation (demonstrating that a model
+had learned the distribution) before conditional generation became the
 dominant practical paradigm.
 
 \subsection{Quality and Diversity}
+\label{sec:quality-diversity}
 
 When sampling from $p_{data}$, two properties matter:
 
-\textbf{Quality (fidelity):} Samples should be realistic and coherent ---
+\textbf{Quality (fidelity):} Samples should be realistic and coherent:
 indistinguishable from examples drawn from the true $p_{data}$. Low-quality
 samples exhibit artifacts, inconsistencies, or nonsensical content.
 
@@ -371,7 +389,7 @@ models are evaluated, which we return to in Section~\ref{sec:evaluation}.
 \subsection{Definition and the Conditional Distribution}
 
 Most practical applications of generative AI require \textbf{conditional
-generation} --- producing content that satisfies a specified condition. Instead
+generation}: producing content that satisfies a specified condition. Instead
 of sampling from the unconditional distribution $p_{data}$, we sample from a
 conditional distribution given some conditioning variable $\mathbf{y}$:
 
@@ -387,7 +405,7 @@ Before proceeding to examples, it is worth understanding what a conditional
 probability distribution \emph{means}. The conditional distribution
 $p_{data}(\mathbf{z} \mid \mathbf{y})$ answers the question: among all outputs
 $\mathbf{z}$ that could plausibly be generated, which are consistent with the
-condition $\mathbf{y}$? By Bayes' theorem:
+condition $\mathbf{y}$? By the definition of conditional probability:
 
 \begin{equation}
 p_{data}(\mathbf{z} \mid \mathbf{y})
@@ -410,11 +428,14 @@ p_{data}(\mathbf{z})
     = \int p_{data}(\mathbf{z} \mid \mathbf{y})\, p_{data}(\mathbf{y})\, d\mathbf{y}
 \end{equation}
 
-In practice, conditioning variables and generated outputs are never explicitly
-computed as probability values. Instead, neural networks learn to approximate
-$p_{data}(\mathbf{z} \mid \mathbf{y})$ from training data, and generation is
-implemented through iterative procedures that produce samples from the learned
-approximation.
+In practice, the full distribution $p_{data}(\mathbf{z} \mid \mathbf{y})$ is
+never written down explicitly, because there are far too many possible
+outputs. Instead, neural networks learn to approximate it from training data,
+and generation is implemented through iterative procedures that produce samples
+from the learned approximation. An autoregressive language model, for example,
+computes an explicit probability for each possible next token (using the
+SoftMax function from Chapter~\ref{ch:minimal-math}) and builds the output one
+token at a time.
 
 \begin{figure}[htbp]
     \centering
@@ -476,9 +497,9 @@ Molecule ($\mathbf{z} \in \mathbb{R}^{N \times 3}$)
 \end{table}
 
 In all cases, the conditioning variable is encoded into a numerical
-representation --- a sequence of token embeddings for text prompts, a vector of
+representation (a sequence of token embeddings for text prompts, a vector of
 image features for reference images, a one-hot or learned embedding for discrete
-constraints --- and this representation is provided to the model alongside the
+constraints), and this representation is provided to the model alongside the
 generation process.
 
 \section{Training Datasets and Learning Data Distributions}
@@ -493,13 +514,13 @@ training dataset consists of $N$ samples drawn from the true data distribution:
 \end{equation}
 
 These samples are assumed to be independent and identically distributed
-(i.i.d.) --- each drawn independently from the same $p_{data}$. The central
+(i.i.d.): each drawn independently from the same $p_{data}$. The central
 assumption of statistical learning applies: with enough representative samples,
 we can learn a good approximation to $p_{data}$ that generalizes to new samples
 not in the training set.
 
 For conditional models, training data consists of pairs $(\mathbf{z}_i,
-\mathbf{y}_i)$ --- outputs paired with their conditions. For example, a
+\mathbf{y}_i)$: outputs paired with their conditions. For example, a
 text-to-image model trains on (image, caption) pairs; a protein structure model
 trains on (structure, sequence) pairs. The quality and coverage of these pairs
 determines how well the model learns $p_{data}(\mathbf{z} \mid \mathbf{y})$.
@@ -511,13 +532,15 @@ Training data sources vary by modality and scale:
 \textbf{Text:} Language model training datasets include web-scraped text,
 digitized books, scientific papers, code repositories, and conversational data.
 Modern large language models train on trillions of tokens. Scale has grown
-rapidly: models from 2020 trained on hundreds of billions of tokens; those from
-2024--2025 train on ten trillion or more.
+rapidly: models from 2020 trained on hundreds of billions of
+tokens~\cite{brown2020gpt3}; those from 2024--2025 train on ten trillion or
+more (Kimi K2, for example, was trained on 15.5 trillion
+tokens~\cite{kimi2025k2}).
 
 \textbf{Images:} Image generation models train on billions of image-text pairs
 scraped from the internet. Data quality varies enormously, from professional
-photography to amateur snapshots. Careful curation --- filtering duplicates,
-removing low-quality content, balancing topics --- is as important as scale.
+photography to amateur snapshots. Careful curation (filtering duplicates,
+removing low-quality content, balancing topics) is as important as scale.
 
 \textbf{Video:} Video datasets are substantially smaller than image datasets due
 to storage and processing costs, and temporal consistency requirements make
@@ -551,7 +574,7 @@ strategies include:
 \subsection{From Data to Learned Distribution}
 
 Training a generative model transforms a finite collection of examples into a
-continuous probability distribution $p_{model}$ that approximates $p_{data}$.
+probability distribution $p_{model}$ that approximates $p_{data}$.
 The process involves five steps:
 
 \begin{enumerate}
@@ -561,17 +584,18 @@ The process involves five steps:
 
 \item \textbf{Define a model architecture:} Choose a neural network structure
       capable of representing the learned distribution (discussed in
-      Chapter~4).
+      Chapter~\ref{ch:architectures}).
 
 \item \textbf{Define a training objective:} Specify a loss function that
       measures how well $p_{model}$ approximates $p_{data}$. Common choices
       include cross-entropy loss for autoregressive models (minimizing the
-      average negative log-probability assigned to training examples) and
-      denoising loss for flow-based models.
+      average negative log-probability assigned to training examples) and a
+      flow-matching loss for flow-based models
+      (Chapter~\ref{ch:flow-models}).
 
 \item \textbf{Optimize model parameters:} Use gradient descent to adjust the
-      model's parameters --- ranging from millions to hundreds of billions ---
-      to minimize the training loss.
+      model's parameters (ranging from millions to more than a
+      trillion~\cite{kimi2025k2}) to minimize the training loss.
 
 \item \textbf{Validate generalization:} Evaluate on held-out data to confirm
       the model approximates $p_{data}$ rather than memorizing training
@@ -585,17 +609,17 @@ The process involves five steps:
     dataset $\{\mathbf{z}_i\}$ sampled from the unknown $p_{data}$ is used to
     optimize the model's parameters until the learned distribution $p_{model}$
     closely approximates $p_{data}$. The gap between $p_{model}$ and $p_{data}$
-    --- the approximation error --- determines where the model fails: outputs
+    (the approximation error) determines where the model fails: outputs
     in regions of $p_{data}$ not well covered by training data will be
     generated poorly or not at all.}
     \label{fig:training_pipeline}
 \end{figure}
 
-The resulting $p_{model}$ is never a perfect replica of $p_{data}$ --- there is
+The resulting $p_{model}$ is never a perfect replica of $p_{data}$: there is
 always approximation error arising from finite data, limited model capacity, and
 imperfect optimization. Understanding where $p_{model}$ deviates from $p_{data}$
---- which regions of the distribution the model covers well and which it covers
-poorly --- is essential for understanding when and why generative models
+(which regions of the distribution the model covers well and which it covers
+poorly) is essential for understanding when and why generative models
 fail.
 
 \section{The Generative AI Pipeline}
@@ -639,14 +663,14 @@ continues to innovate in all of them.
 
 \section{Model Families}
 
-Modern generative AI systems fall into two broad architectural families,
+Modern generative AI systems fall into two broad families,
 distinguished by how they represent and sample from $p_{model}$.
 
 \subsection{Transformer-Based Autoregressive Models}
 
 Transformer-based models~\cite{vaswani2017attention} decompose the joint
-distribution over a sequence using the chain rule of probability ---
-the same factorization that Shannon wrote down in 1948:
+distribution over a sequence using the chain rule of probability, the
+same exact factorization described earlier in this chapter:
 
 \begin{equation}
 p_{model}(\mathbf{z})
@@ -657,45 +681,39 @@ Generation proceeds one element at a time, left to right: the model samples
 $z_1$, then samples $z_2$ given $z_1$, then $z_3$ given $z_1, z_2$, and so
 on. At each step, the transformer architecture computes the conditional
 distribution $p_{model}(z_i \mid z_1, \ldots, z_{i-1})$ by attending to all
-previous elements simultaneously --- overcoming the limitation of Markov's
+previous elements simultaneously. This overcomes the limitation of Markov's
 one-step memory by conditioning on the full history.
 
 This autoregressive approach applies naturally to any discrete sequence:
 text tokens, image tokens, audio tokens, or any other modality whose outputs
-can be represented as a sequence drawn from a finite vocabulary. Chapter~4
-describes the transformer architecture that makes this computation tractable
+can be represented as a sequence drawn from a finite vocabulary.
+Chapter~\ref{ch:architectures} describes the transformer architecture that makes this computation tractable
 at scale.
 
 \subsection{Flow-Based Generative Models}
 
 Flow-based models take a fundamentally different approach. Rather than
 factorizing the distribution autoregressively, they learn a continuous
-transformation $F_\theta$ that maps a simple source distribution (typically
-Gaussian noise $\mathbf{\epsilon} \sim \mathcal{N}(0, \mathbf{I})$) to the
-data distribution $p_{data}$:
+transformation that carries a simple source distribution (typically Gaussian
+noise $\boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})$) to the data
+distribution $p_{data}$. The transformation is defined by a learned velocity
+field $v_\theta(\mathbf{z}, t)$ that tells each point how to move at time
+$t \in [0, 1]$. Starting from noise at $t = 0$, a sample follows this field
+until $t = 1$:
 
 \begin{equation}
-\mathbf{z} = F_\theta(\mathbf{\epsilon}), \qquad \mathbf{\epsilon} \sim
-\mathcal{N}(0, \mathbf{I})
+\mathbf{z}_1 = \mathbf{z}_0 + \int_0^1 v_\theta(\mathbf{z}_t, t)\, dt,
+\qquad \mathbf{z}_0 = \boldsymbol{\epsilon} \sim \mathcal{N}(0, \mathbf{I})
 \end{equation}
 
-Generation is a single forward pass through $F_\theta$: sample noise, apply
-the learned transformation, obtain a data sample. Training learns $F_\theta$
-such that the distribution of $F_\theta(\mathbf{\epsilon})$ matches $p_{data}$.
-
-In practice, $F_\theta$ is typically decomposed into a sequence of $T$
-incremental steps, each making a small adjustment to the current sample:
-
-\begin{equation}
-\mathbf{z}_T = \mathbf{z}_0 + \int_0^T v_\theta(\mathbf{z}_t, t)\, dt
-\end{equation}
-
-where $v_\theta$ is a learned velocity field and $\mathbf{z}_0 = \mathbf{\epsilon}$
-is the initial noise. The model learns to follow a flow from noise to data.
+In practice, the integral is approximated numerically with a fixed number of
+small steps, each making a small adjustment to the current sample. Training
+learns $v_\theta$ such that the distribution of $\mathbf{z}_1$ matches
+$p_{data}$; Chapter~\ref{ch:flow-models} develops this in detail.
 \emph{Diffusion models} are a closely related family that parameterize the
-same transformation through a denoising process rather than a continuous flow;
-they belong to the same broad genre and share the noise-to-data generation
-paradigm.
+same noise-to-data transformation through a denoising process rather than a
+velocity field; they belong to the same broad genre and share the
+noise-to-data generation paradigm.
 
 Flow-based models excel at generating continuous, high-dimensional outputs
 such as images and video, where the autoregressive token-by-token approach
@@ -735,7 +753,7 @@ models~\cite{ouyang2022training}).
 Fr\'{e}chet Inception Distance (FID), which measures the distributional
 distance between generated and real images in a deep feature
 space~\cite{heusel2017gans}. FID captures the quality-diversity tradeoff
-introduced in Section~3.3 --- a model that generates only a few high-quality
+introduced in Section~\ref{sec:quality-diversity}: a model that generates only a few high-quality
 images scores poorly on FID because the generated distribution does not cover
 $p_{data}$. Prompt adherence is evaluated separately using CLIPScore, which
 measures similarity between the generated image and the text prompt in a
@@ -751,7 +769,7 @@ GuacaMol providing systematic comparison~\cite{brown2019guacamol}.
 In all modalities, no single metric perfectly captures quality. Robust
 evaluation combines automatic metrics with human expert review, accepting that
 the approximation gap between $p_{model}$ and $p_{data}$ manifests differently
-in different dimensions --- a model may be fluent but hallucinate facts, or
+in different dimensions. A model may be fluent but hallucinate facts, or
 generate realistic-looking images that fail to follow the prompt.
 
 \section{Conclusion}
@@ -768,7 +786,7 @@ Several key insights emerge:
 
 \textbf{Generation has deep mathematical roots.} The probabilistic view of
 sequences traces directly to Markov (1913) and Shannon (1948). Modern generative
-AI is the computational realization of their program --- learning conditional
+AI is the computational realization of their program: learning conditional
 probability distributions from data, at a scale neither could have imagined.
 
 \textbf{Conditioning is what makes generation useful.} Unconditional sampling
@@ -776,16 +794,16 @@ from $p_{data}$ is theoretically elegant but practically limited. Conditioning
 on a prompt, a reference, or a constraint transforms a curiosity into a tool.
 
 \textbf{Approximation is unavoidable.} Every generative model learns
-$p_{model} \approx p_{data}$ from finite data. The gap between them --- which
-regions of the distribution the model covers well and which it covers poorly ---
+$p_{model} \approx p_{data}$ from finite data. The gap between them (which
+regions of the distribution the model covers well and which it covers poorly)
 determines where the model succeeds and where it fails.
 
-\textbf{Two architectural families dominate.} Transformer-based autoregressive
+\textbf{Two model families dominate.} Transformer-based autoregressive
 models apply the chain rule of probability to discrete sequences; flow-based
 models learn continuous transformations from noise to data. Both are described
 in detail in subsequent chapters.
 
-As we proceed to Chapter~4, we will build on these foundations to explore the
-transformer architecture that underpins most modern generative models ---
-seeing how the abstract conditional distributions defined here are concretely
+As we proceed to Chapter~\ref{ch:architectures}, we will build on these
+foundations to explore the transformer architecture that underpins most modern
+generative models, seeing how the abstract conditional distributions defined here are concretely
 approximated by self-attention, feedforward networks, and large-scale training.
