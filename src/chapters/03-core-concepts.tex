@@ -640,12 +640,33 @@ interaction:
 \item \textbf{Pretraining:} Train the base model on the large-scale dataset
       to learn $p_{model} \approx p_{data}$.
 
-\item \textbf{Fine-tuning (optional):} Further train on curated high-quality
-      data or task-specific examples to specialize the model.
-
-\item \textbf{Alignment (optional):} Use techniques such as reinforcement
-      learning from human feedback (RLHF) to align model outputs with human
-      preferences and safety requirements.
+\item \textbf{Post-training:} Turn the pretrained base model, which can only
+      continue text, into a useful assistant. Post-training is now a standard
+      part of building a model rather than an optional extra, and is applied
+      across a wide range of recent language models~\cite{lambert2024tulu3}.
+      It usually combines three steps:
+      \begin{itemize}
+      \item \emph{Supervised fine-tuning (SFT):} train on curated examples of
+            prompts paired with high-quality responses
+            (Section~\ref{sec:sft}).
+      \item \emph{Preference alignment:} train the model toward responses
+            that people prefer and that meet safety requirements, using
+            reinforcement learning from human feedback
+            (RLHF)~\cite{ouyang2022training} or direct preference optimization
+            (DPO)~\cite{rafailov2023} (Chapter~\ref{ch:rlhf}).
+      \item \emph{Reinforcement learning with verifiable rewards (RLVR):}
+            for tasks whose answers can be checked automatically, such as a
+            math problem with a known answer or code that must pass its
+            tests, the reward comes from the checker instead of a learned
+            model of human preferences~\cite{lambert2024tulu3}. Training on
+            such rewards at large scale is how recent \emph{reasoning models}
+            learn to work through hard problems step by step, checking and
+            revising their own work~\cite{deepseek2025r1}. RLVR uses the
+            reinforcement learning methods introduced in
+            Chapter~\ref{ch:rl}.
+      \end{itemize}
+      Task-specific fine-tuning can follow, to specialize a model for one
+      domain.
 
 \item \textbf{Inference optimization:} Quantize, distill, or otherwise
       compress the model for efficient generation at deployment scale.
@@ -748,6 +769,38 @@ HELM~\cite{liang2022helm}), factual accuracy (with metrics designed specifically
 to detect hallucinations~\cite{lin2021truthfulqa}), and alignment with user
 intent (typically assessed through human preference studies or reward
 models~\cite{ouyang2022training}).
+
+As language models became general-purpose assistants, three further
+approaches came into wide use:
+
+\begin{itemize}
+\item \emph{LLM-as-a-judge.} A strong language model is asked to grade or
+      compare the answers of other models to open-ended questions. Zheng et
+      al.\ found that GPT-4 as a judge agreed with human preferences more than
+      80\% of the time, the same level at which humans agree with each
+      other~\cite{zheng2023judging}. Judges have known biases, however: they
+      can favor the answer shown first, prefer longer answers, and favor
+      answers written by themselves.
+\item \emph{Arenas.} Instead of a fixed test set, people submit their own
+      prompts, see answers from two models side by side, and vote
+      for the better one. Statistical methods turn many such pairwise votes
+      into a ranking. Chatbot Arena, the best-known example, had collected
+      over 240,000 votes within its first months~\cite{chiang2024arena}.
+\item \emph{Hard benchmarks for reasoning and agents.} Benchmarks are
+      written to stay difficult as models improve. GPQA contains 448
+      graduate-level science questions on which PhD experts score 65\% and
+      skilled non-experts with web access score only
+      34\%~\cite{rein2023gpqa}. SWE-bench measures whether a model can act as
+      a software agent: given a real code repository and a GitHub issue, it
+      must edit the code to resolve the issue. When SWE-bench
+      was released, the best model resolved fewer than 2\% of its 2,294
+      issues~\cite{jimenez2024swebench}.
+\end{itemize}
+
+Any public benchmark can leak into the web text used for training, which
+inflates scores without reflecting real ability. Careful evaluations therefore
+check training data for overlap with test questions and remove it, a step
+called \emph{decontamination}~\cite{lambert2024tulu3}.
 
 \textbf{Image generation.} The standard metric for realism and diversity is the
 Fr\'{e}chet Inception Distance (FID), which measures the distributional
