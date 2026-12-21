@@ -485,8 +485,11 @@ setbacks, and breakthroughs. Several themes stand out.
 
 \textbf{Ideas persist.} The weighted sum of inputs that McCulloch and Pitts
 wrote down in 1943 appears, in more sophisticated form, in every transformer
-layer operating today. The gradient-based learning rule that Rosenblatt
-proposed in 1958 is the foundation of backpropagation and modern optimizers.
+layer operating today. The perceptron rule that Rosenblatt proposed in 1958
+introduced the principle of learning from mistakes: adjust each weight in
+proportion to the error. Because the perceptron's outputs were all-or-nothing,
+the rule was not itself gradient descent, but backpropagation and modern
+optimizers apply the same principle through the gradient of a smooth loss.
 Fundamental mathematical structures have proven more durable than any
 particular implementation.
 
