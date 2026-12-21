@@ -1,0 +1,854 @@
+\chapter{Reinforcement Learning from Human Feedback}
+\label{ch:rlhf}
+
+\section{Introduction}
+\label{sec:rlhf_intro}
+
+The previous chapters developed the machinery for training large language
+models and adapting them to specific tasks. A deeper challenge remains:
+how do we align these models with the complex, context-dependent values
+that humans actually care about? A helpful assistant should be informative
+without being verbose, honest without being blunt, creative without
+confabulating. These properties are subjective, intertwined, and nearly
+impossible to encode as explicit rules or as a supervised learning target.
+
+A further difficulty is that helpfulness and harmlessness are in tension.
+A model optimized purely to be helpful will eventually produce harmful
+outputs when users request them; a model optimized purely to refuse
+potentially harmful requests will become evasively unhelpful. Neither
+extreme is acceptable. The reward signal for alignment must capture both
+dimensions simultaneously, and the training procedure must balance them
+without collapsing to either extreme.
+
+Reinforcement Learning from Human Feedback (RLHF) addresses these
+challenges by replacing handcrafted reward functions with a reward model
+learned from human judgments~\cite{christiano2017,ouyang2022training}.
+Rather than specifying what good behavior looks like, we show the model
+examples of relative preference --- ``response A is better than response B''
+--- and let it learn the underlying patterns. This approach has become the
+cornerstone of modern AI alignment.
+
+The key insight is that humans are better at comparing outcomes than
+specifying objectives~\cite{christiano2017}. Consider teaching someone to
+make a good cup of coffee. Specifying the exact temperature, brewing time,
+and coffee-to-water ratio is difficult, and the numbers may not capture
+what you actually value. But presenting two cups and saying ``this one is
+better'' is natural and reliable. After enough such comparisons, the student
+learns what you prefer. RLHF applies exactly this principle to language
+model training.
+
+One might ask: if we have examples of good responses, why not simply
+fine-tune on those examples using supervised learning? Several reasons
+motivate the preference-based approach. Generating high-quality
+demonstrations requires humans to write complete, polished responses from
+scratch, which is expensive and slow. Expressing a preference between two
+responses is much faster and cheaper. Beyond cost, human judgments are
+inherently comparative --- people struggle with consistent absolute ratings
+but agree much more reliably when comparing two options directly. Finally,
+supervised learning teaches the model to imitate training data, constraining
+it to the style and quality of whatever demonstrations are available. RL
+optimization allows the model to explore diverse ways of achieving high
+reward, potentially exceeding the quality of any individual demonstration.
+
+The RLHF pipeline consists of three stages, each addressing a different
+aspect of the alignment problem: supervised fine-tuning to establish basic
+instruction-following capability, reward model training to learn a reward
+function from human preferences, and reinforcement learning to optimize the
+policy against that reward function. We examine each in turn.
+
+\section{The RLHF Pipeline}
+\label{sec:rlhf_pipeline}
+
+\subsection{Stage 1: Supervised Fine-Tuning}
+\label{sec:rlhf-sft}
+
+Applying reinforcement learning directly to a pre-trained base model faces
+a bootstrapping problem. A base model trained on internet text predicts
+likely continuations; it does not naturally follow instructions or produce
+complete, well-structured responses. If the model's initial outputs are
+incoherent, the reward signal provides no useful gradient information ---
+the policy must first achieve basic competence before RL can improve it.
+
+Supervised fine-tuning (SFT) solves this by training the model on
+high-quality demonstrations before RL begins. The SFT dataset consists of
+$(x, y)$ pairs where $x$ is a prompt and $y$ is a carefully written
+response. These demonstrations are created by human contractors following
+detailed quality guidelines, curated from existing high-quality sources,
+or produced by augmenting existing responses to meet quality standards.
+Quality matters far more than quantity; a typical SFT dataset contains
+tens of thousands of examples, small by pre-training standards, but each
+carefully crafted to exhibit the target behavior.
+
+The SFT objective is standard maximum likelihood. We fine-tune the
+pre-trained model $\pi_{\theta_0}$ by maximizing the log-likelihood of
+demonstrated responses:
+
+\begin{equation}
+\label{eq:sft_objective}
+\mathcal{L}_{\text{SFT}}(\theta)
+= \mathbb{E}_{(x,y) \sim \mathcal{D}_{\text{SFT}}}
+    \left[ \log \pi_\theta(y \mid x) \right]
+\end{equation}
+
+For a response of length $T$, the log-likelihood decomposes
+token-by-token using the chain rule:
+
+\begin{equation}
+\label{eq:sft_chain}
+\log \pi_\theta(y \mid x)
+= \sum_{t=0}^{T-1} \log \pi_\theta(y_t \mid x, y_{<t})
+\end{equation}
+
+The model is trained to maximize this sum across all demonstration pairs,
+learning to predict each response token given the prompt and all preceding
+response tokens.
+
+The SFT model $\pi^{\text{SFT}}$ serves two roles after training. It
+provides the policy initialization for Stage 3, giving the RL optimizer a
+competent starting point. And it becomes the \emph{reference policy} ---
+during RL, we will prevent the optimized policy from drifting too far from
+$\pi^{\text{SFT}}$, ensuring that fluency and coherence are preserved even
+as we optimize for human preferences.
+
+\subsection{Stage 2: Reward Model Training}
+\label{sec:reward_model}
+
+The second stage converts human preference judgments into a scalar reward
+function that the RL optimizer can use.
+
+\subsubsection{Preference Data Collection}
+\label{sec:preference_data}
+
+For each prompt $x$ in the training set, multiple candidate responses are
+sampled from $\pi^{\text{SFT}}$:
+
+\begin{equation}
+\label{eq:response_sampling}
+y_1, y_2, \ldots, y_k \sim \pi^{\text{SFT}}(\cdot \mid x)
+\end{equation}
+
+with typically $k = 4$ to $9$ responses per prompt. Human annotators are
+then shown pairs of responses and asked to select the better one. Each
+annotation records a triple $(x, y_w, y_l)$ where $y_w$ is the preferred
+(winning) response and $y_l$ is the less preferred (losing) response.
+These triples are collected into the preference dataset
+$\mathcal{D}_{\text{pref}}$.
+
+Annotators receive detailed guidelines specifying what ``better'' means
+for the target application. For a general-purpose assistant, this typically
+covers helpfulness (does the response adequately address the prompt?),
+harmlessness (does it avoid harmful or inappropriate content?), and honesty
+(does it acknowledge uncertainty and avoid fabrication?). The specific
+criteria are application-dependent and their precise formulation
+substantially affects what the reward model learns.
+
+Early approaches to learning from human feedback used absolute ratings ---
+``rate this response from 1 to 10'' --- but these proved unreliable.
+Different annotators use scales inconsistently, and humans find it
+cognitively difficult to assign absolute scores to open-ended text.
+Pairwise comparisons are far more reliable: inter-annotator agreement
+is substantially higher when raters choose between two options than when
+they assign numerical scores independently.
+
+\subsubsection{The Bradley-Terry Model}
+\label{sec:bradley_terry}
+
+We need a probabilistic model of human preferences to turn pairwise
+comparisons into a learnable objective. The Bradley-Terry
+model~\cite{bradley1952rank} provides this. It assumes each response has
+an underlying scalar quality captured by a reward $r(x, y)$, and that the
+probability of preferring $y_w$ over $y_l$ is:
+
+\begin{equation}
+\label{eq:bradley_terry}
+P(y_w \succ y_l \mid x)
+= \frac{\exp(r(x, y_w))}{\exp(r(x, y_w)) + \exp(r(x, y_l))}
+\end{equation}
+
+This can be written more compactly using the sigmoid function
+$\sigma(z) = 1 / (1 + \exp(-z))$:
+
+\begin{equation}
+\label{eq:bradley_terry_sigmoid}
+P(y_w \succ y_l \mid x) = \sigma(r(x, y_w) - r(x, y_l))
+\end{equation}
+
+The model captures the intuition that larger reward differences produce
+more deterministic preferences: when $r(x, y_w) \gg r(x, y_l)$ the
+sigmoid approaches 1 (near-certain preference for the winner); when
+rewards are equal the sigmoid is 0.5 (no preference). The model satisfies
+monotonicity (higher reward implies higher preference probability),
+symmetry ($P(y_w \succ y_l) + P(y_l \succ y_w) = 1$), and approximate
+transitivity.
+
+Note that the absolute values of rewards are arbitrary under the
+Bradley-Terry model --- only differences matter. Adding any constant $c$
+to all rewards leaves preferences unchanged:
+$\sigma((r_w + c) - (r_l + c)) = \sigma(r_w - r_l)$. This is why we
+optimize differences rather than absolute scores.
+
+\subsubsection{Reward Model Architecture and Training}
+\label{sec:rm_architecture}
+
+We parameterize the reward function as a neural network $r_\phi(x, y)$
+that outputs a scalar score. The architecture is initialized from
+$\pi^{\text{SFT}}$ weights, which already encode rich representations of
+language quality. The language modeling head is replaced with a linear
+projection onto a single scalar value; the rest of the transformer
+backbone processes the concatenated prompt-response sequence and the
+final hidden state is projected to produce $r_\phi(x, y)$.
+
+Training maximizes the likelihood of observed preferences. For each
+comparison $(x, y_w, y_l)$ in $\mathcal{D}_{\text{pref}}$, we want the
+model to assign higher reward to $y_w$ than to $y_l$. Taking the negative
+log-likelihood of the Bradley-Terry model gives the training objective:
+
+\begin{equation}
+\label{eq:rm_loss}
+\mathcal{L}_{\text{RM}}(\phi)
+= -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}_{\text{pref}}}
+    \left[ \log \sigma(r_\phi(x, y_w) - r_\phi(x, y_l)) \right]
+\end{equation}
+
+To see why this is maximum likelihood, note that we want to maximize the
+probability of the observed preferences:
+
+\begin{align}
+\label{eq:rm_mle}
+\max_\phi\; P(\text{observed preferences} \mid \phi)
+&= \max_\phi \prod_{(x,y_w,y_l)} P(y_w \succ y_l \mid x, \phi) \notag \\
+&= \max_\phi \prod_{(x,y_w,y_l)}
+    \sigma(r_\phi(x, y_w) - r_\phi(x, y_l))
+\end{align}
+
+Taking the logarithm and negating to convert maximization to minimization:
+
+\begin{equation}
+\label{eq:rm_loss_derived}
+\mathcal{L}_{\text{RM}}(\phi)
+= -\sum_{(x,y_w,y_l)}
+    \log \sigma(r_\phi(x, y_w) - r_\phi(x, y_l))
+\end{equation}
+
+This is equivalent to binary cross-entropy where the positive class is
+``$y_w$ is preferred'', the logit is $r_\phi(x, y_w) - r_\phi(x, y_l)$,
+and the target is always 1. After training, reward model quality is
+assessed on held-out preference pairs:
+
+\begin{equation}
+\label{eq:rm_accuracy}
+\text{Accuracy}
+= \frac{1}{|\mathcal{D}_{\text{test}}|}
+    \sum_{(x, y_w, y_l)} \mathbb{I}[r_\phi(x, y_w) > r_\phi(x, y_l)]
+\end{equation}
+
+Typical values are 65--75\%, compared to 50\% for a random baseline and
+70--80\% for human-human agreement on the same comparisons.
+
+\subsection{Stage 3: Reinforcement Learning Fine-Tuning}
+\label{sec:rl_finetuning}
+
+The third stage uses the learned reward model to fine-tune the policy
+toward generating responses humans prefer.
+
+\subsubsection{The RL Problem Formulation}
+\label{sec:rlhf_formulation}
+
+Language generation maps naturally onto the RL framework from
+Chapter~\ref{ch:rl}. The state at step $t$ is the prompt together with
+all tokens generated so far: $s_t = (x, y_{<t})$. The action is the
+next token: $a_t = y_t$. The state transition is deterministic ---
+appending $y_t$ to $y_{<t}$ gives $s_{t+1}$. An episode is one complete
+response generation. The reward is sparse: the reward model provides a
+scalar $r_\phi(x, y)$ only at the end of the episode, after the full
+response $y$ has been generated.
+
+The policy $\pi_\theta(y_t \mid x, y_{<t})$ is the language model's
+next-token distribution. The objective is to maximize expected reward:
+
+\begin{equation}
+\label{eq:rlhf_naive}
+J(\theta) = \mathbb{E}_{x \sim \mathcal{D}}\,
+    \mathbb{E}_{y \sim \pi_\theta(\cdot \mid x)}
+    [r_\phi(x, y)]
+\end{equation}
+
+Blindly optimizing this objective leads to a failure mode known as
+\emph{reward hacking}: the policy learns to exploit imperfections in the
+reward model rather than improving genuine quality. Without constraints,
+the policy might generate verbose responses (more text provides more
+surface for reward model exploitation), repetitive patterns that score
+high on the reward model but are unhelpful in practice, or text that has
+drifted so far from natural language that it is incoherent yet achieves
+high reward model scores.
+
+The deeper principle at work is Goodhart's Law: when a measure becomes
+a target, it ceases to be a good measure. The reward model is an
+imperfect proxy for true human preferences, trained on a finite dataset
+from $\pi^{\text{SFT}}$. As the policy moves away from that distribution,
+the reward model's predictions become increasingly unreliable. Optimizing
+the proxy too aggressively destroys the very quality it was meant to
+capture.
+
+\subsubsection{The KL-Constrained Objective}
+\label{sec:kl_constraint}
+
+The solution is to add a KL divergence penalty that prevents the policy
+from drifting too far from the SFT reference:
+
+\begin{equation}
+\label{eq:rlhf_objective}
+J_{\text{RLHF}}(\theta)
+= \mathbb{E}_{x \sim \mathcal{D}}\,
+    \mathbb{E}_{y \sim \pi_\theta(\cdot \mid x)}
+    [r_\phi(x, y)]
+    - \beta \cdot \mathbb{D}_{\text{KL}}
+    [\pi_\theta(\cdot \mid x) \,\|\, \pi^{\text{SFT}}(\cdot \mid x)]
+\end{equation}
+
+The KL divergence measures how different the current policy is from the
+reference:
+
+\begin{equation}
+\label{eq:kl_divergence}
+\mathbb{D}_{\text{KL}}[\pi_\theta \,\|\, \pi^{\text{SFT}}]
+= \mathbb{E}_{y \sim \pi_\theta}
+    \left[ \log \frac{\pi_\theta(y \mid x)}{\pi^{\text{SFT}}(y \mid x)} \right]
+\end{equation}
+
+which decomposes token-by-token as:
+
+\begin{equation}
+\label{eq:kl_tokenwise}
+\mathbb{D}_{\text{KL}}[\pi_\theta \,\|\, \pi^{\text{SFT}}]
+= \sum_{t=0}^{T-1} \mathbb{E}_{y_t \sim \pi_\theta}
+    \left[ \log \frac{\pi_\theta(y_t \mid x, y_{<t})}
+                     {\pi^{\text{SFT}}(y_t \mid x, y_{<t})} \right]
+\end{equation}
+
+The coefficient $\beta$ controls the strength of the constraint, typically
+in the range $[0.01, 0.1]$. A larger $\beta$ keeps the policy closer to
+$\pi^{\text{SFT}}$, limiting reward improvement but preventing hacking. A
+smaller $\beta$ allows more aggressive optimization but increases the risk
+of reward exploitation.
+
+The KL penalty serves three purposes simultaneously. It maintains fluency:
+$\pi^{\text{SFT}}$ generates coherent language, and staying close to it
+ensures the optimized policy remains readable. It defines a trust region
+within which the reward model is well-calibrated: the reward model was
+trained on samples from $\pi^{\text{SFT}}$, so its predictions are most
+reliable near that distribution. And it prevents mode collapse: without
+the penalty, the policy might converge to generating a small set of
+high-scoring responses to every prompt, losing the diversity needed for
+a general-purpose assistant.
+
+\paragraph{Deriving the Closed-Form Optimal Policy}
+
+There is a deeper mathematical justification for this objective. We can find the absolute optimal theoretical policy, $\pi^*(y \mid x)$, by treating this as a constrained optimization problem, exactly as we did in Section~\ref{sec:lagrange-multipliers}. 
+
+Instead of optimizing the parameters $\theta$, let us find the optimal probability distribution $\pi$ that maximizes the expected reward minus the KL penalty, subject to the hard constraint that $\pi$ must be a valid probability distribution ($\sum_y \pi(y \mid x) = 1$).
+
+\textbf{1. Formulate the Lagrangian:}
+Using the Method of Lagrange Multipliers, we combine our objective function and our sum-to-one constraint:
+\begin{equation}
+\mathcal{L}(\pi, \lambda) = \sum_y \pi(y \mid x) r(x, y) - \beta \sum_y \pi(y \mid x) \log \frac{\pi(y \mid x)}{\pi^{\text{SFT}}(y \mid x)} + \lambda \left( 1 - \sum_y \pi(y \mid x) \right)
+\end{equation}
+
+\textbf{2. Find the Stationary Point:}
+We take the partial derivative of the Lagrangian with respect to the probability of a specific output sequence, $\pi(y \mid x)$. Using the product rule on the KL term, this yields:
+\begin{equation}
+\frac{\partial \mathcal{L}}{\partial \pi(y \mid x)} = r(x,y) - \beta \left( \log \frac{\pi(y \mid x)}{\pi^{\text{SFT}}(y \mid x)} + 1 \right) - \lambda
+\end{equation}
+Setting this derivative to zero to find the maximum gives us:
+\begin{equation}
+\beta \log \frac{\pi(y \mid x)}{\pi^{\text{SFT}}(y \mid x)} = r(x,y) - \beta - \lambda
+\end{equation}
+Isolating $\pi(y \mid x)$ yields our unnormalized optimal policy:
+\begin{equation}
+\label{eq:unnormalized_optimal}
+\pi(y \mid x) = \pi^{\text{SFT}}(y \mid x) \exp\left( \frac{r(x,y)}{\beta} \right) \exp\left( -1 - \frac{\lambda}{\beta} \right)
+\end{equation}
+
+\textbf{3. Solve for the Constraint Term:}
+Notice that the final term, $\exp(-1 - \lambda/\beta)$, is a constant that does not depend on $y$. To satisfy our constraint that the probabilities must sum to 1, this constant must perfectly normalize the rest of the equation. We define the normalizing constant (or partition function) $Z(x)$ as the sum over all possible responses:
+\begin{equation}
+Z(x) = \sum_y \pi^{\text{SFT}}(y \mid x) \exp\left(\frac{r(x,y)}{\beta}\right)
+\end{equation}
+Therefore, our constant $\exp(-1 - \lambda/\beta)$ must equal $1/Z(x)$. 
+
+\textbf{Conclusion:}
+Substituting this back into Equation~\ref{eq:unnormalized_optimal}, we arrive at the beautiful, closed-form optimal solution:
+\begin{equation}
+\label{eq:kl_optimal}
+\pi^*(y \mid x)
+= \frac{1}{Z(x)}\, \pi^{\text{SFT}}(y \mid x)
+    \exp\!\left(\frac{1}{\beta} r(x, y)\right)
+\end{equation}
+
+The optimal policy $\pi^*$ is simply the original SFT policy, scaled exponentially by the reward score. We did not derive the closed form to satisfy a theoretical curiosity. In fact, it directly motivates the Direct Preference Optimization (DPO) approach discussed in Section~\ref{sec:dpo}.
+
+\section{Proximal Policy Optimization (PPO) for RLHF}
+\label{sec:ppo_rlhf}
+
+Policy gradient methods like REINFORCE could in principle optimize the
+RLHF objective, but they suffer from high variance and instability that
+is particularly severe when each episode is a full text generation. PPO
+addresses both problems~\cite{schulman2017} and has become the standard
+algorithm for Stage 3 of RLHF.
+
+\subsection{The Policy Ratio}
+\label{sec:policy_ratio}
+
+PPO operates by collecting experience under the current policy
+$\pi_{\theta_{\text{old}}}$, then updating to a new policy $\pi_\theta$.
+Define the \textbf{probability ratio}:
+
+\begin{equation}
+\label{eq:policy_ratio}
+\rho_t(\theta)
+= \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\theta_{\text{old}}}(a_t \mid s_t)}
+\end{equation}
+
+This ratio measures how much more or less likely the new policy is to take
+action $a_t$ relative to the old policy. A ratio greater than 1 means the
+new policy favors this action more; less than 1 means it favors it less;
+equal to 1 means no change.
+
+The standard policy gradient objective would be $\mathcal{L}^{\text{PG}}
+(\theta) = \mathbb{E}_t[\rho_t(\theta) A_t]$, where $A_t$ is the advantage
+from Chapter~\ref{ch:rl}. However, nothing in this objective prevents
+$\rho_t$ from becoming arbitrarily large, and large updates can
+catastrophically destabilize the policy.
+
+\subsection{The Clipped Objective}
+\label{sec:clipped_objective}
+
+PPO constrains the update by clipping the probability ratio, producing a
+conservative lower bound on the true objective:
+
+\begin{equation}
+\label{eq:ppo_clip}
+\mathcal{L}^{\text{CLIP}}(\theta)
+= \mathbb{E}_t\!\left[
+    \min\!\left(
+        \rho_t(\theta)\, A_t,\;
+        \mathrm{clip}(\rho_t(\theta), 1-\epsilon, 1+\epsilon)\, A_t
+    \right)
+\right]
+\end{equation}
+
+where $\epsilon$ is a hyperparameter typically set to 0.2. The $\min$
+operator creates a pessimistic bound: it ignores probability changes that
+improve the objective beyond the clip threshold, but retains the full
+penalty for changes that make the objective worse. To understand why,
+consider the two cases separately.
+
+\textbf{Positive advantage ($A_t > 0$).} The action was better than
+expected; we want to increase its probability. The unclipped term
+$\rho_t A_t$ grows without bound as $\rho_t$ increases. The clipped term
+caps the benefit at $\rho_t = 1 + \epsilon$, so once the policy has moved
+enough to make this action substantially more likely, additional increases
+provide no gradient signal. The $\min$ takes the unclipped term when
+$\rho_t$ is small (the policy has not yet moved much, and we still want to
+push it) and the clipped term when $\rho_t > 1 + \epsilon$ (the policy
+has moved enough). Table~\ref{tab:ppo_positive} summarizes the behavior
+for $A_t = 1.0$ and $\epsilon = 0.2$.
+
+\begin{table}[htbp]
+\centering
+\caption{PPO clipping behavior with positive advantage ($A_t = 1.0$,
+    $\epsilon = 0.2$, clip range $[0.8, 1.2]$).}
+\label{tab:ppo_positive}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lcl}
+\hline
+\textbf{Scenario} & \textbf{Objective value} & \textbf{Effect} \\
+\hline
+$\rho_t < 0.8$ (prob decreased)         & $\rho_t A_t$   & full gradient, push back up \\
+$0.8 \le \rho_t \le 1.2$ (modest change)& $\rho_t A_t$   & standard update \\
+$\rho_t > 1.2$ (large increase)          & $1.2\, A_t$    & clipped, no further incentive \\
+\hline
+\end{tabular}
+\end{table}
+
+\textbf{Negative advantage ($A_t < 0$).} The action was worse than
+expected; we want to decrease its probability. Here the $\min$ retains the
+full penalty when $\rho_t > 1 + \epsilon$ (the policy is incorrectly
+increasing probability of a bad action) and clips when $\rho_t <
+1 - \epsilon$ (the policy has already decreased the probability enough).
+Table~\ref{tab:ppo_negative} summarizes the behavior for $A_t = -1.0$.
+
+\begin{table}[htbp]
+\centering
+\caption{PPO clipping behavior with negative advantage ($A_t = -1.0$,
+    $\epsilon = 0.2$, clip range $[0.8, 1.2]$).}
+\label{tab:ppo_negative}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{lcl}
+\hline
+\textbf{Scenario} & \textbf{Objective value} & \textbf{Effect} \\
+\hline
+$\rho_t < 0.8$ (large decrease)          & $0.8\, A_t$    & clipped, prevent collapse \\
+$0.8 \le \rho_t \le 1.2$ (modest change) & $\rho_t A_t$   & standard update \\
+$\rho_t > 1.2$ (prob increased)          & $\rho_t A_t$   & full penalty retained \\
+\hline
+\end{tabular}
+\end{table}
+
+In summary: PPO limits the incentive to change the policy in the
+beneficial direction beyond a threshold, but retains the full penalty
+when the policy moves in the detrimental direction. This asymmetry is
+what makes the objective a conservative lower bound.
+
+\subsection{The Complete PPO-RLHF Algorithm}
+\label{sec:ppo_algorithm}
+
+The RLHF training loop requires four models simultaneously: the policy
+$\pi_\theta$ being trained, the frozen reference policy $\pi^{\text{SFT}}$
+for the KL penalty, the reward model $r_\phi$ for computing episode
+rewards, and a value network $V_\psi$ for computing advantages. The memory
+and parallelism techniques required to serve these models simultaneously
+are those developed in Chapters~\ref{ch:pretraining} and~\ref{ch:inference};
+the reward model and reference policy require only inference, while the
+policy and value network require gradient computation.
+
+Algorithm~\ref{alg:ppo_rlhf} presents the complete procedure including
+GAE advantage estimation from Chapter~\ref{ch:rl}.
+
+\begin{algorithm}[H]
+\caption{PPO-RLHF with GAE}
+\label{alg:ppo_rlhf}
+\begin{algorithmic}[1]
+\Require SFT model $\pi^{\text{SFT}}$, reward model $r_\phi$,
+    prompt dataset $\mathcal{D}$
+\Require $\epsilon = 0.2$ (clip), $\beta = 0.02$ (KL coefficient),
+    $K = 4$ (update epochs), $\gamma = 1.0$, $\lambda = 0.95$ (GAE)
+\State Initialize $\pi_\theta \leftarrow \pi^{\text{SFT}}$,
+    $\pi_{\text{ref}} \leftarrow \pi^{\text{SFT}}$ (frozen),
+    value network $V_\psi$
+
+\Repeat
+    \State \textbf{Phase 1 --- Experience collection}
+    \State $\pi_{\theta_{\text{old}}} \leftarrow \pi_\theta$
+    \State Sample prompts $\{x_1, \ldots, x_B\} \sim \mathcal{D}$
+    \For{each prompt $x_i$}
+        \State Generate response $y_i = (y_{i,0}, \ldots, y_{i,T-1})$
+            using $\pi_{\theta_{\text{old}}}$
+        \State Compute terminal reward: $R_i \leftarrow r_\phi(x_i, y_i)$
+        \For{$t = 0$ to $T-1$}
+            \State $p_t \leftarrow \pi_{\theta_{\text{old}}}(y_{i,t}
+                \mid x_i, y_{i,<t})$;\quad
+                $p_t^{\text{ref}} \leftarrow \pi_{\text{ref}}(y_{i,t}
+                \mid x_i, y_{i,<t})$
+            \State Store $\mathrm{lp}_{i,t}^{\text{old}} \leftarrow \log p_t$
+            \State $\hat{r}_{i,t} \leftarrow
+                -\beta \log(p_t / p_t^{\text{ref}})$
+                \Comment{per-token KL penalty}
+        \EndFor
+        \State $\hat{r}_{i,T-1} \leftarrow \hat{r}_{i,T-1} + R_i$
+            \Comment{add terminal reward to last token}
+        \For{$t = 0$ to $T-1$}
+            \State $v_{i,t} \leftarrow V_\psi(x_i, y_{i,<t})$
+        \EndFor
+        \State $v_{i,T} \leftarrow 0$ \Comment{terminal value}
+    \EndFor
+
+    \State \textbf{Phase 2 --- GAE advantage estimation}
+    \For{each prompt $x_i$}
+        \State $g \leftarrow 0$
+        \For{$t = T-1$ \textbf{down to} $0$}
+            \State $\delta_t \leftarrow
+                \hat{r}_{i,t} + \gamma v_{i,t+1} - v_{i,t}$
+                \Comment{TD error}
+            \State $\hat{A}_{i,t} \leftarrow \delta_t + \gamma\lambda\, g$;\quad
+                $g \leftarrow \hat{A}_{i,t}$
+            \State $\hat{R}_{i,t} \leftarrow \hat{A}_{i,t} + v_{i,t}$
+                \Comment{value target}
+        \EndFor
+    \EndFor
+    \State Normalize: $\hat{A} \leftarrow
+        (\hat{A} - \mathrm{mean}(\hat{A})) /
+        (\mathrm{std}(\hat{A}) + 10^{-8})$
+
+    \State \textbf{Phase 3 --- Policy and value updates}
+    \For{epoch $k = 1$ to $K$}
+        \For{each mini-batch
+            $(x, y_{<t}, y_t, \hat{A}_t, \hat{R}_t,
+            \mathrm{lp}^{\text{old}}_t)$}
+            \State $\mathrm{lp}_t \leftarrow
+                \log \pi_\theta(y_t \mid x, y_{<t})$
+            \State $\rho_t(\theta) \leftarrow
+                \exp(\mathrm{lp}_t - \mathrm{lp}^{\text{old}}_t)$
+            \State $\mathcal{L}^{\text{CLIP}} \leftarrow
+                \mathbb{E}\bigl[-\min(\rho_t \hat{A}_t,\,
+                \mathrm{clip}(\rho_t, 1{-}\epsilon, 1{+}\epsilon)
+                \hat{A}_t)\bigr]$
+            \State $\mathcal{L}^{V} \leftarrow
+                \mathbb{E}\bigl[(V_\psi(x, y_{<t}) - \hat{R}_t)^2\bigr]$
+            \State Update $\theta, \psi$ via gradient descent on
+                $\mathcal{L}^{\text{CLIP}} + c_1 \mathcal{L}^{V}$
+        \EndFor
+    \EndFor
+\Until{converged}
+\end{algorithmic}
+\end{algorithm}
+
+\section{Extensions and Alternatives}
+\label{sec:rlhf_extensions}
+
+\subsection{Direct Preference Optimization}
+\label{sec:dpo}
+
+The three-stage RLHF pipeline is effective but complex: it requires
+training a reward model, running a computationally expensive RL loop, and
+managing four large models simultaneously. Direct Preference Optimization
+(DPO)~\cite{rafailov2023} eliminates the reward model and RL loop entirely,
+optimizing the policy directly from preference data.
+
+\subsubsection{Derivation from the KL-Constrained Optimum}
+\label{sec:dpo_derivation}
+
+DPO begins from the closed-form optimal solution to the KL-constrained
+objective, Equation~\ref{eq:kl_optimal}:
+
+\begin{equation}
+\pi^*(y \mid x)
+= \frac{1}{Z(x)}\, \pi_{\text{ref}}(y \mid x)
+    \exp\!\left(\frac{1}{\beta} r(x, y)\right)
+\end{equation}
+
+Rearranging to express the reward in terms of the optimal policy:
+
+\begin{align}
+\pi^*(y \mid x) \cdot Z(x)
+    &= \pi_{\text{ref}}(y \mid x)
+        \exp\!\left(\frac{r(x,y)}{\beta}\right) \notag \\
+\frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)}
+    &= \frac{1}{Z(x)} \exp\!\left(\frac{r(x,y)}{\beta}\right) \notag \\
+\log \frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)}
+    &= \frac{r(x,y)}{\beta} - \log Z(x) \notag \\
+r(x, y)
+    &= \beta \log \frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)}
+        + \beta \log Z(x)
+\label{eq:reward_from_policy}
+\end{align}
+
+Now substitute this expression for $r(x, y)$ into the Bradley-Terry
+preference model, Equation~\ref{eq:bradley_terry_sigmoid}:
+
+\begin{align}
+P(y_w \succ y_l \mid x)
+&= \sigma(r(x, y_w) - r(x, y_l)) \notag \\
+&= \sigma\!\left(
+    \beta \log \frac{\pi^*(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+    + \beta \log Z(x)
+    - \beta \log \frac{\pi^*(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
+    - \beta \log Z(x)
+\right) \notag \\
+&= \sigma\!\left(
+    \beta \log \frac{\pi^*(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+    - \beta \log \frac{\pi^*(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
+\right)
+\label{eq:dpo_preference}
+\end{align}
+
+The partition function $Z(x)$ cancels exactly. This is the key step: the
+preference probability can be expressed directly in terms of the policy
+ratio $\pi^* / \pi_{\text{ref}}$ without ever needing to compute $Z(x)$,
+which is intractable in general. Replacing $\pi^*$ with the parameterized
+policy $\pi_\theta$ gives the DPO loss:
+
+\begin{equation}
+\label{eq:dpo_loss}
+\mathcal{L}_{\text{DPO}}(\theta)
+= -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}_{\text{pref}}}
+    \left[
+    \log \sigma\!\left(
+        \beta \log \frac{\pi_\theta(y_w \mid x)}
+                        {\pi_{\text{ref}}(y_w \mid x)}
+        - \beta \log \frac{\pi_\theta(y_l \mid x)}
+                          {\pi_{\text{ref}}(y_l \mid x)}
+    \right)
+    \right]
+\end{equation}
+
+This is a supervised learning objective: given a preference triple
+$(x, y_w, y_l)$, compute the log-probability of both responses under both
+$\pi_\theta$ and $\pi_{\text{ref}}$, form the log-ratio differences, and
+maximize the probability of the observed preference. No reward model, no
+RL loop, no four-model training setup.
+
+\subsubsection{DPO Algorithm and Properties}
+\label{sec:dpo_algorithm}
+
+\begin{algorithm}[H]
+\caption{Direct Preference Optimization (DPO)}
+\label{alg:dpo}
+\begin{algorithmic}[1]
+\Require Preference dataset $\mathcal{D} = \{(x^{(i)}, y_w^{(i)},
+    y_l^{(i)})\}_{i=1}^N$
+\Require Reference model $\pi_{\text{ref}}$ (frozen),
+    policy $\pi_\theta$ (initialized from $\pi_{\text{ref}}$)
+\Require $\beta = 0.1$, learning rate $\eta$, batch size $B$
+
+\While{not converged}
+    \State Sample batch $\mathcal{B} \sim \mathcal{D}$
+    \For{$(x, y_w, y_l)$ in $\mathcal{B}$}
+        \State Compute $\log \pi_\theta(y_w \mid x)$,
+            $\log \pi_\theta(y_l \mid x)$ via forward pass on $\pi_\theta$
+        \State Compute $\log \pi_{\text{ref}}(y_w \mid x)$,
+            $\log \pi_{\text{ref}}(y_l \mid x)$ via forward pass on
+            $\pi_{\text{ref}}$
+        \State $\hat{r}_\theta(x, y_w) \leftarrow \beta
+            \bigl(\log \pi_\theta(y_w \mid x)
+            - \log \pi_{\text{ref}}(y_w \mid x)\bigr)$
+        \State $\hat{r}_\theta(x, y_l) \leftarrow \beta
+            \bigl(\log \pi_\theta(y_l \mid x)
+            - \log \pi_{\text{ref}}(y_l \mid x)\bigr)$
+        \State $\ell \leftarrow
+            -\log \sigma\bigl(\hat{r}_\theta(x, y_w)
+            - \hat{r}_\theta(x, y_l)\bigr)$
+    \EndFor
+    \State Update $\theta \leftarrow \theta
+        - \eta\, \nabla_\theta \frac{1}{B}\sum_{\mathcal{B}} \ell$
+\EndWhile
+\State \Return $\pi_\theta$
+\end{algorithmic}
+\end{algorithm}
+
+The quantities $\hat{r}_\theta(x, y) = \beta \log (\pi_\theta(y \mid x) /
+\pi_{\text{ref}}(y \mid x))$ are the \emph{implicit rewards} induced by
+the policy --- the reward values for which $\pi_\theta$ is the optimal
+KL-constrained policy. DPO trains $\pi_\theta$ to assign higher implicit
+reward to preferred responses without ever materializing an explicit reward
+model.
+
+DPO is simpler, more stable, and more computationally efficient than PPO:
+it requires only two models (policy and frozen reference) rather than four,
+has no RL instabilities to manage, and runs as ordinary supervised learning.
+Its main limitation is that the implicit reward cannot be queried directly,
+making it harder to incorporate complex multi-objective constraints or to
+perform reward introspection. PPO remains useful when the reward function
+must combine multiple objectives with different relative weights, or when
+the training signal comes from a source other than pairwise comparisons.
+
+\subsection{Constitutional AI}
+\label{sec:constitutional_ai}
+
+Human preference labeling is expensive and scales poorly. Constitutional
+AI (CAI)~\cite{bai2022} addresses this by using the model itself to
+generate preference labels, guided by a set of explicit principles called
+a \emph{constitution}.
+
+The constitution is a list of natural language principles specifying
+desired behavior, for example: ``choose the response that is least likely
+to cause harm'', ``choose the response that is most truthful and
+acknowledges uncertainty'', ``choose the response that best respects human
+autonomy.'' These principles are transparent, auditable, and modifiable ---
+unlike implicit human preferences, the criteria driving model behavior can
+be inspected and updated.
+
+Training proceeds in two phases. In the first phase, the model generates
+an initial response to a prompt, then critiques that response against each
+constitutional principle, then revises the response to address the critique.
+The original and revised responses form a supervised fine-tuning dataset:
+
+\begin{equation}
+\label{eq:cai_sft}
+\mathcal{L}_{\text{CAI}}(\theta)
+= -\mathbb{E}_{x}\!\left[
+    \log \pi_\theta(y_{\text{revised}} \mid x)
+\right]
+\end{equation}
+
+In the second phase, Reinforcement Learning from AI Feedback (RLAIF),
+the model generates multiple responses per prompt and an AI evaluator ---
+rather than a human --- compares pairs of responses according to the
+constitutional principles. These AI-generated preference labels are used
+to train a reward model and run standard PPO, exactly as in RLHF but
+with the human annotator replaced by the AI evaluator. Empirically, RLAIF
+produces reward models that match the quality of human-labeled RLHF on
+helpfulness, and sometimes exceed it on harmlessness, likely because AI
+labels are more consistent than human labels for nuanced safety judgments.
+
+The key advantage of CAI is scalability: once the constitution is written,
+preference data can be generated automatically at low marginal cost. The
+open question is whether AI judgments align with the full diversity of
+human values, particularly across different cultures and populations --- a
+question that applies equally to RLHF, since human annotators also
+represent only a subset of perspectives.
+
+\section{Evaluation}
+\label{sec:rlhf_evaluation}
+
+Evaluating RLHF models requires tracking several complementary metrics
+because no single measurement captures the full picture.
+
+The reward model's predictive accuracy on held-out comparisons,
+Equation~\ref{eq:rm_accuracy}, provides the most direct measure of whether
+the learned reward function reflects human preferences. Values in the
+65--75\% range are typical; significantly below this suggests noisy
+annotations or insufficient data, and significantly above may indicate
+overfitting to annotator-specific patterns.
+
+During RL training, the KL divergence from the reference policy:
+
+\begin{equation}
+\label{eq:eval_kl}
+\mathrm{KL} = \mathbb{E}_x\, \mathbb{E}_{y \sim \pi_\theta}
+    \left[ \log \frac{\pi_\theta(y \mid x)}{\pi^{\text{SFT}}(y \mid x)} \right]
+\end{equation}
+
+should be monitored continuously. A rapidly growing KL is an early warning
+sign of reward hacking or mode collapse. Perplexity on a held-out language
+modeling benchmark measures whether the policy retains fluency; a large
+increase indicates the model is losing general language capability.
+
+The most direct measure of improvement is the win rate: collecting new
+human preference comparisons between the RL-optimized policy and the SFT
+baseline:
+
+\begin{equation}
+\label{eq:win_rate}
+\text{Win rate}
+= \frac{\#(\pi_{\text{RL}} \text{ preferred})}
+       {\#(\text{total comparisons})}
+\end{equation}
+
+A win rate significantly above 50\% against the SFT baseline confirms
+that RL optimization is producing genuine improvements rather than
+reward model exploitation. Tracking reward model score alongside KL
+divergence also helps diagnose reward hacking: if reward increases while
+KL grows rapidly and win rate stops improving, the policy is likely
+exploiting reward model weaknesses rather than improving genuine quality.
+
+\section{Conclusion}
+\label{sec:rlhf_conclusion}
+
+RLHF resolves a tension that no amount of pre-training or supervised
+fine-tuning can address: the gap between what can be specified as a
+training objective and what humans actually want. Pre-training maximizes
+likelihood over internet text, which includes harmful, misleading, and
+low-quality content alongside the useful. Supervised fine-tuning on
+demonstrations can improve quality but is bounded by the quality of
+whatever demonstrations are available and cannot directly optimize the
+subjective dimensions of helpfulness and harmlessness that matter most in
+deployment.
+
+RLHF reframes the problem: instead of specifying what good behavior looks
+like, we learn it from comparisons. The reward model distills human
+preferences into a differentiable signal; the KL constraint prevents
+optimization from exploiting the reward model's inevitable imperfections;
+and the RL loop pushes the policy toward behavior that humans genuinely
+prefer rather than behavior that merely resembles demonstrated responses.
+DPO shows that the RL loop itself can be eliminated when the training
+signal comes from pairwise preferences, by directly training the policy
+to assign higher implicit reward to preferred responses.
+
+The fundamental challenge that RLHF addresses --- aligning a learned system
+with values that are difficult to specify formally --- is not unique to
+language models. It is the central problem of applied machine learning:
+our ability to optimize objectives has far outpaced our ability to specify
+the right objectives. RLHF is one answer to that challenge, and
+understanding it deeply provides a foundation for whatever alignment
+methods emerge as the field continues to develop.

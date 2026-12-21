@@ -29,6 +29,8 @@ jobs:
     - name: Build PDF
       run: |
         cd src
+        # Three passes so table-of-contents page numbers are correct
+        pdflatex -interaction=nonstopmode book.tex
         pdflatex -interaction=nonstopmode book.tex
         pdflatex -interaction=nonstopmode book.tex
         

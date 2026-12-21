@@ -1,0 +1,6 @@
+# LaTeX build artifacts (src/ and src/chapters/)
+*.aux
+*.log
+*.out
+*.toc
+src/book.pdf

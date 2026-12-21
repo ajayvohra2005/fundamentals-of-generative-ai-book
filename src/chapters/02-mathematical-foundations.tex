@@ -1,0 +1,719 @@
+\chapter{Mathematical Foundations for Generative AI}
+\label{ch:minimal-math}
+
+\section{Introduction}
+
+Generative AI systems, despite their seemingly magical capabilities, are built upon a foundation of relatively straightforward mathematical concepts. At their core, these models manipulate numbers—vast arrays of numbers—through operations that can be understood with high school mathematics and a bit of linear algebra. This chapter provides the essential mathematical toolkit needed to understand how generative AI systems work.
+
+The mathematics we'll explore serves several critical purposes in generative AI. First, it provides the language for representing information: words become vectors, images become tensors, and probabilities govern generation. Second, it defines the operations models perform: transforming inputs through matrix multiplications, computing similarities via dot products, and selecting outputs using probability distributions. Third, it enables learning: gradient calculations tell us how to adjust billions of parameters to improve model performance.
+
+We present this material as ``minimal math''—the essential concepts without unnecessary complexity. Our goal is practical understanding rather than mathematical rigor. If you can follow the examples and grasp the intuitions, you have sufficient mathematical background to understand modern generative AI.
+
+\section{Scalars: The Building Blocks}
+
+\subsection{Definition and Properties}
+
+A scalar is simply a single real number—a quantity with magnitude but no direction. Scalars are the most basic mathematical objects we'll encounter, yet they pervade generative AI systems as individual weights, activation values, and probabilities.
+
+Examples of scalars include:
+\begin{equation}
+3.23, \quad -2.47, \quad 0.435, \quad 10.54
+\end{equation}
+
+In generative AI contexts, scalars represent individual parameters (such as a single weight in a neural network), single probabilities (such as the likelihood of generating a particular token), or scalar functions (such as a loss value that measures model performance on a task).
+
+Scalars follow the familiar arithmetic operations: addition, subtraction, multiplication, and division. When we scale a vector or matrix, we multiply each element by a scalar. When we compute a loss function, we typically obtain a scalar value that summarizes model performance. The simplicity of scalars belies their importance—billions of scalar parameters collectively encode the knowledge within large language models.
+
+\section{Vectors: Ordered Collections of Numbers}
+
+\subsection{Vector Representation}
+
+A vector is an ordered array of real numbers, where the length of the array defines the vector's dimension. Vectors are fundamental to generative AI because they provide a way to represent complex objects—words, sentences, images, or any data—as points in high-dimensional space.
+
+Consider a vector $\mathbf{x}$ of dimension $d = 4$:
+
+\begin{equation}
+\mathbf{x} = \begin{bmatrix}
+3.23 \\
+-2.47 \\
+0.435 \\
+10.54
+\end{bmatrix}
+\end{equation}
+
+This is a \textbf{column vector}, where elements are arranged vertically. The same vector can be written as a \textbf{row vector}:
+
+\begin{equation}
+\mathbf{x}^T = \begin{bmatrix} 3.23 & -2.47 & 0.435 & 10.54 \end{bmatrix}
+\end{equation}
+
+The superscript $T$ denotes the transpose operation, which converts columns to rows and vice versa.
+
+\subsection{Vectors in Generative AI}
+
+In language models, vectors represent word embeddings—numerical representations that capture semantic meaning. The word ``king'' might be represented as a 768-dimensional vector, where each dimension captures some aspect of meaning. Similar words have similar vectors, enabling models to understand relationships and analogies.
+
+In image generation models, vectors can represent latent codes—compressed representations of images. A 512-dimensional vector might encode all the information needed to generate a detailed portrait, with different dimensions controlling features like age, gender, expression, and lighting.
+
+The dimension of a vector determines its expressiveness. Higher dimensions allow more nuanced representations but require more computation. Modern language models use embedding dimensions ranging from hundreds to thousands, balancing expressiveness with efficiency.
+
+\subsection{Vector Norm: Measuring Magnitude} \label{subsec:vector_norm}
+
+The norm (or magnitude) of a vector quantifies its length—how far the vector reaches from the origin in its space. For a $d$-dimensional vector $\mathbf{x}$, the Euclidean norm (also called the L2 norm) is defined as:
+
+\begin{equation}
+\|\mathbf{x}\| = \sqrt{\sum_{i=1}^{d} x_i^2}
+\end{equation}
+
+This is simply the generalization of the Pythagorean theorem to arbitrary dimensions. For our example vector:
+
+\begin{equation}
+\|\mathbf{x}\| = \sqrt{3.23^2 + (-2.47)^2 + 0.435^2 + 10.54^2}
+\end{equation}
+
+Computing this yields approximately $\|\mathbf{x}\| \approx 11.16$.
+
+\subsection{Unit Vectors and Normalization}
+
+A \textbf{unit vector} is a vector with norm equal to 1. Unit vectors are important in generative AI for several reasons. They provide a standard scale for comparisons, they enable pure directional information without magnitude interference, and they stabilize certain mathematical operations.
+
+To create a unit vector from any vector $\mathbf{x}$, we normalize by dividing each element by the vector's norm:
+
+\begin{equation}
+\hat{\mathbf{x}} = \frac{\mathbf{x}}{\|\mathbf{x}\|} = \frac{1}{\|\mathbf{x}\|} \begin{bmatrix}
+x_1 \\
+x_2 \\
+\vdots \\
+x_d
+\end{bmatrix}
+\end{equation}
+
+The normalized vector $\hat{\mathbf{x}}$ points in the same direction as $\mathbf{x}$ but has unit length. In language models, normalizing embeddings before computing similarities ensures that comparison depends only on direction (semantic relationship) and not magnitude (which might reflect word frequency or other artifacts).
+
+\subsection{Linear Transformations}
+
+A transformation $T$ is called a \textbf{linear transformation} if it satisfies two properties for all scalars $a$ and all vectors $\mathbf{x}$ and $\mathbf{y}$:
+
+\begin{equation}
+T(\mathbf{x} + \mathbf{y}) = T(\mathbf{x}) + T(\mathbf{y})
+\end{equation}
+
+\begin{equation}
+T(a\mathbf{x}) = aT(\mathbf{x})
+\end{equation}
+
+These properties capture the essence of ``linearity''—the transformation distributes over addition and commutes with scalar multiplication. Linear transformations are fundamental to neural networks because they're computationally efficient and mathematically well-behaved.
+
+A simple example: scaling each element of a vector by 2 is a linear transformation. If $T(\mathbf{x}) = 2\mathbf{x}$, then $T(\mathbf{x} + \mathbf{y}) = 2(\mathbf{x} + \mathbf{y}) = 2\mathbf{x} + 2\mathbf{y} = T(\mathbf{x}) + T(\mathbf{y})$, and $T(a\mathbf{x}) = 2(a\mathbf{x}) = a(2\mathbf{x}) = aT(\mathbf{x})$.
+
+Neural networks consist of layers of linear transformations (matrix multiplications) followed by nonlinear activation functions. The linear transformations provide computational efficiency and enable effective learning via backpropagation, while the nonlinear activations provide the expressive power needed to model complex functions.
+
+\section{Probability Vectors and the SoftMax Function}
+
+\subsection{Probability Vectors}
+
+A \textbf{probability vector} is a special vector whose elements are real numbers between 0 and 1 that sum to exactly 1. Probability vectors represent probability distributions over discrete outcomes.
+
+Example probability vector $\mathbf{p}$:
+
+\begin{equation}
+\mathbf{p} = \begin{bmatrix}
+0.80 \\
+0.07 \\
+0.01 \\
+0.12
+\end{bmatrix}
+\end{equation}
+
+This vector might represent the probability distribution over four possible next words in a language model: the model assigns 80\% probability to the first word, 7\% to the second, 1\% to the third, and 12\% to the fourth.
+
+Probability vectors satisfy two constraints:
+\begin{enumerate}
+\item Each element $p_i$ satisfies $0 \leq p_i \leq 1$
+\item The sum of all elements equals 1: $\sum_{i=1}^{K} p_i = 1$
+\end{enumerate}
+
+\subsection{The SoftMax Function}
+
+The SoftMax function provides a way to convert any real-valued vector into a valid probability vector. This transformation is ubiquitous in generative AI, appearing in the output layers of language models, attention mechanisms, and classification systems.
+
+Given a real-valued vector $\mathbf{x}$ with $K$ elements, the SoftMax function $\sigma(\mathbf{x})$ produces a probability vector of the same dimension. The $i^{th}$ element is defined as:
+
+\begin{equation}
+\sigma(\mathbf{x})_i = \frac{e^{x_i}}{\sum_{j=1}^{K} e^{x_j}}
+\end{equation}
+
+where $e \approx 2.71828$ is Euler's number (the base of natural logarithms).
+
+The SoftMax function has several important properties:
+
+\textbf{Normalization:} The denominator normalizes the outputs so they sum to 1, satisfying the probability constraint.
+
+\textbf{Exponentiation:} The exponential function ensures all outputs are positive (necessary for probabilities) and amplifies differences between inputs. Larger input values lead to larger output probabilities, but the relationship is smooth and differentiable.
+
+\textbf{Temperature:} The function can be modified with a temperature parameter $\tau$: $\sigma(\mathbf{x}/\tau)_i = \frac{e^{x_i/\tau}}{\sum_{j=0}^{d} e^{x_j/\tau}}$. Higher temperatures make the distribution more uniform (more random generation), while lower temperatures make it more peaked (more deterministic generation).
+
+\subsubsection{SoftMax Example}
+
+Consider the real-valued vector:
+\begin{equation}
+\mathbf{x}^T = [0.85841407 \quad 0.03210117 \quad -0.0451724 \quad 0.76411179]
+\end{equation}
+
+Applying SoftMax yields:
+\begin{equation}
+\sigma(\mathbf{x}^T) = [0.3632689 \quad 0.15898827 \quad 0.14716536 \quad 0.33057747]
+\end{equation}
+
+Notice that:
+\begin{itemize}
+\item All values are between 0 and 1
+\item The values sum to 1 (within numerical precision)
+\item The largest input (0.858...) corresponds to the largest output probability (0.363...)
+\item Even the negative input (-0.045...) produces a valid probability (0.147...)
+\end{itemize}
+
+In a language model, if these represented logits (pre-SoftMax scores) for four possible next words, the model would select the first word with 36.3\% probability, the fourth word with 33.1\% probability, and so on.
+
+\section{Measuring Probability Distributions}
+
+\subsection{KL-Divergence}
+\label{sec:kl-divergence}
+
+The Kullback-Leibler (KL) divergence measures how different one probability distribution is from another. Given two probability vectors $\mathbf{p}$ and $\mathbf{q}$ with $K$ elements, where all elements of $\mathbf{q}$ are positive ($q_i > 0$), the KL-divergence is:
+
+\begin{equation}
+D_{KL}(\mathbf{p} \| \mathbf{q}) = \sum_{i=1}^{K} \left( p_i \ln p_i - p_i \ln q_i \right)
+\end{equation}
+
+This can be rewritten as:
+\begin{equation}
+D_{KL}(\mathbf{p} \| \mathbf{q}) = \sum_{i=1}^{K} p_i \ln \frac{p_i}{q_i}
+\end{equation}
+
+KL-divergence has several important properties:
+
+\textbf{Non-negativity:} $D_{KL}(\mathbf{p} \| \mathbf{q}) \geq 0$, with equality only when $\mathbf{p} = \mathbf{q}$
+
+\textbf{Asymmetry:} Generally $D_{KL}(\mathbf{p} \| \mathbf{q}) \neq D_{KL}(\mathbf{q} \| \mathbf{p})$
+
+\textbf{Not a distance metric:} Due to asymmetry and failure to satisfy the triangle inequality
+
+In generative AI, KL-divergence is used to measure how well a model's predicted distribution matches the true data distribution.
+
+\subsection{Cross-Entropy}
+\label{sec:cross-entropy}
+
+Cross-entropy is a special case of KL-divergence that arises frequently in machine learning. When the true distribution $\mathbf{p}$ is a one-hot vector (exactly one element is 1, all others are 0), the KL-divergence simplifies to the cross-entropy:
+
+\begin{equation}
+H(\mathbf{p}, \mathbf{q}) = -\sum_{i=1}^{K} p_i \ln q_i
+\end{equation}
+
+\subsubsection{Cross-Entropy Example}
+
+Consider:
+\begin{equation}
+\mathbf{p} = \begin{bmatrix} 0 \\ 0 \\ 1 \end{bmatrix}, \quad
+\mathbf{q} = \begin{bmatrix} 0.75 \\ 0.05 \\ 0.20 \end{bmatrix}
+\end{equation}
+
+Here $\mathbf{p}$ represents the true label (the third class), and $\mathbf{q}$ represents the model's predicted probabilities. The cross-entropy is:
+
+\begin{equation}
+H(\mathbf{p}, \mathbf{q}) = -(0 \cdot \ln 0.75 + 0 \cdot \ln 0.05 + 1 \cdot \ln 0.20)
+\end{equation}
+
+\begin{equation}
+H(\mathbf{p}, \mathbf{q}) = -\ln 0.20 \approx 1.609
+\end{equation}
+
+The cross-entropy depends only on the probability the model assigns to the correct class. If the model assigns high probability to the correct answer, cross-entropy is low (good). If the model assigns low probability to the correct answer, cross-entropy is high (bad).
+
+In language model training, cross-entropy loss measures how well the model predicts the next token. For each position in the training text, we have a one-hot true distribution (the actual next token) and the model's predicted distribution over all possible tokens. Minimizing cross-entropy trains the model to assign high probability to the correct next token.
+
+\section{Dot Products: Measuring Similarity}
+
+\subsection{Definition and Computation}
+
+The dot product (also called inner product) of two vectors with the same number of elements is computed by multiplying corresponding elements and summing the results. The dot product of two vectors always produces a scalar.
+
+For a row vector $\mathbf{a}^T$ and column vector $\mathbf{b}$:
+
+\begin{equation}
+\mathbf{a}^T = [3.0 \quad 1.0 \quad 4.0 \quad -0.5]
+\end{equation}
+
+\begin{equation}
+\mathbf{b} = \begin{bmatrix}
+2.0 \\
+-6.0 \\
+0.25 \\
+2.0
+\end{bmatrix}
+\end{equation}
+
+The dot product is:
+\begin{equation}
+\mathbf{a}^T \mathbf{b} = 3.0 \cdot 2.0 + 1.0 \cdot (-6.0) + 4.0 \cdot 0.25 + (-0.5) \cdot 2.0
+\end{equation}
+
+\begin{equation}
+\mathbf{a}^T \mathbf{b} = 6.0 - 6.0 + 1.0 - 1.0 = 0
+\end{equation}
+
+\subsection{Geometric Interpretation}
+
+The dot product has a profound geometric interpretation. For vectors $\mathbf{a}$ and $\mathbf{b}$:
+
+\begin{equation}
+\mathbf{a}^T \mathbf{b} = \|\mathbf{a}\| \|\mathbf{b}\| \cos \theta
+\end{equation}
+
+where $\theta$ is the angle between the vectors. This reveals that the dot product measures both magnitude and directional alignment:
+
+\begin{itemize}
+\item When vectors point in the same direction ($\theta = 0$), $\cos \theta = 1$, and the dot product is maximally positive
+\item When vectors are perpendicular ($\theta = 90^\circ$), $\cos \theta = 0$, and the dot product is zero (the vectors are orthogonal)
+\item When vectors point in opposite directions ($\theta = 180^\circ$), $\cos \theta = -1$, and the dot product is maximally negative
+\end{itemize}
+
+\subsection{Dot Products in Generative AI}
+
+For normalized vectors (unit vectors), the dot product directly gives the cosine of the angle, providing a similarity measure. This cosine similarity is ubiquitous in generative AI:
+
+\textbf{Semantic similarity:} In language models, the dot product of normalized word embeddings measures semantic similarity. ``King'' and ``queen'' have high cosine similarity, while ``king'' and ``pencil'' have low similarity.
+
+\textbf{Attention mechanisms:} The attention mechanism in transformers computes dot products between query and key vectors to determine which parts of the input to focus on. Higher dot products indicate higher relevance.
+
+\textbf{Retrieval:} When retrieving relevant documents for a query, systems compute dot products between query embeddings and document embeddings, ranking by similarity.
+
+The efficiency of dot product computation—it's a simple sum of element-wise products—makes it practical even for high-dimensional vectors, enabling transformers to scale to thousands of dimensions.
+
+\section{Matrices: Linear Transformations}
+
+\subsection{Matrix Structure and Notation}
+
+A matrix is a two-dimensional array of numbers arranged in rows and columns. The shape of a matrix is specified as (num\_rows, num\_columns). Consider matrix $\mathbf{A}$ with shape $(4, 3)$:
+
+\begin{equation}
+\mathbf{A} = \begin{bmatrix}
+0.550 & 0.377 & 0.194 \\
+0.285 & 0.038 & 0.617 \\
+0.566 & 0.842 & 0.715 \\
+0.105 & 0.966 & 0.985
+\end{bmatrix}
+\end{equation}
+
+Matrices are denoted by bold capital letters. Individual elements are referenced by subscripts: $A_{ij}$ refers to the element in row $i$, column $j$.
+
+\subsection{Matrix Transpose}
+
+The transpose of a matrix $\mathbf{A}$, denoted $\mathbf{A}^T$, is obtained by interchanging rows and columns. If $\mathbf{A}$ has shape $(m, n)$, then $\mathbf{A}^T$ has shape $(n, m)$. The element at position $(i, j)$ in $\mathbf{A}$ appears at position $(j, i)$ in $\mathbf{A}^T$.
+
+For our example:
+
+\begin{equation}
+\mathbf{A}^T = \begin{bmatrix}
+0.550 & 0.285 & 0.566 & 0.105 \\
+0.377 & 0.038 & 0.842 & 0.966 \\
+0.194 & 0.617 & 0.715 & 0.985
+\end{bmatrix}
+\end{equation}
+
+The transpose operation is fundamental in neural networks, particularly in backpropagation where gradients flow backward through transposed weight matrices.
+
+\subsection{Matrices and Vectors}
+
+A matrix can be viewed in two complementary ways:
+
+\textbf{As stacked row vectors:} Each row of the matrix is a row vector. Matrix $\mathbf{A}$ consists of 4 row vectors stacked vertically, each with 3 elements.
+
+\textbf{As stacked column vectors:} Each column of the matrix is a column vector. Matrix $\mathbf{A}$ consists of 3 column vectors placed side by side, each with 4 elements.
+
+This dual perspective is important: when we multiply a matrix by a vector, we can think either of taking dot products with the matrix's rows or of taking a weighted combination of the matrix's columns.
+
+Note that the $i^{th}$ row vector $\mathbf{a}_i^T$ and the $i^{th}$ column vector $\mathbf{a}_i$ are different vectors—they live in different spaces and serve different roles.
+
+\section{Matrix Operations}
+
+\subsection{Matrix Addition and Subtraction}
+
+Matrix addition and subtraction are element-wise operations: matrices of the same shape are added or subtracted by combining corresponding elements. If $\mathbf{A}$ and $\mathbf{B}$ both have shape $(m, n)$, then $\mathbf{C} = \mathbf{A} + \mathbf{B}$ also has shape $(m, n)$, with $C_{ij} = A_{ij} + B_{ij}$.
+
+These operations are commutative: $\mathbf{A} + \mathbf{B} = \mathbf{B} + \mathbf{A}$.
+
+\subsection{Matrix Multiplication}
+
+Matrix multiplication is more complex and non-commutative. Given matrices $\mathbf{A}$ of shape $(m, k)$ and $\mathbf{B}$ of shape $(k, n)$, the product $\mathbf{C} = \mathbf{AB}$ has shape $(m, n)$.
+
+\textbf{Dimension requirement:} The matrices can only be multiplied if the number of columns in $\mathbf{A}$ equals the number of rows in $\mathbf{B}$.
+
+\textbf{Element computation:} Element $C_{ij}$ is the dot product of the $i^{th}$ row of $\mathbf{A}$ and the $j^{th}$ column of $\mathbf{B}$:
+
+\begin{equation}
+C_{ij} = \mathbf{a}_i^T \mathbf{b}_j = \sum_{p=1}^{k} A_{ip} B_{pj}
+\end{equation}
+
+\subsection{Matrix Multiplication Example}
+
+Consider:
+\begin{equation}
+\mathbf{A} = \begin{bmatrix}
+0.678 & 0.390 & 0.022 \\
+0.671 & 0.395 & 0.514 \\
+0.262 & 0.250 & 0.014 \\
+0.654 & 0.317 & 0.529
+\end{bmatrix}, \quad
+\mathbf{B} = \begin{bmatrix}
+0.089 & 0.193 & 0.151 & 0.573 \\
+0.267 & 0.056 & 0.704 & 0.939 \\
+0.460 & 0.272 & 0.104 & 0.953
+\end{bmatrix}
+\end{equation}
+
+The product $\mathbf{C} = \mathbf{AB}$ has shape $(4, 4)$. Let's compute $C_{11}$:
+
+\begin{equation}
+C_{11} = \mathbf{a}_1^T \mathbf{b}_1 = 0.678 \cdot 0.089 + 0.390 \cdot 0.267 + 0.022 \cdot 0.460 \approx 0.175
+\end{equation}
+
+The complete result is:
+
+\begin{equation}
+\mathbf{C} = \begin{bmatrix}
+0.175 & 0.158 & 0.379 & 0.776 \\
+0.402 & 0.291 & 0.433 & 1.246 \\
+0.097 & 0.068 & 0.217 & 0.398 \\
+0.387 & 0.287 & 0.377 & 1.176
+\end{bmatrix}
+\end{equation}
+
+Matrix multiplication is the fundamental operation in neural networks. Each layer performs a matrix multiplication (followed by a nonlinearity), transforming the input representation into a new representation that captures higher-level features.
+
+\subsection{Matrices as Linear Operators}
+
+A matrix $\mathbf{A}$ of shape $(m, n)$ can be viewed as a linear operator that maps vectors from $\mathbb{R}^n$ to $\mathbb{R}^m$. Given a column vector $\mathbf{x}$ of shape $(n, 1)$, multiplication yields:
+
+\begin{equation}
+\mathbf{y} = \mathbf{A}\mathbf{x}
+\end{equation}
+
+where $\mathbf{y}$ has shape $(m, 1)$.
+
+\subsection{Example of Matrix as Operator}
+
+\begin{equation}
+\begin{bmatrix}
+0.7607 \\
+1.3522
+\end{bmatrix}
+=
+\begin{bmatrix}
+0.1378 & 0.5252 & 0.3610 \\
+0.6697 & 0.8013 & 0.5315
+\end{bmatrix}
+\begin{bmatrix}
+0.4582 \\
+0.6547 \\
+0.9797
+\end{bmatrix}
+\end{equation}
+
+The matrix transforms a 3-dimensional input vector into a 2-dimensional output vector. This transformation is linear—it preserves the operations of vector addition and scalar multiplication.
+
+In neural networks, weight matrices serve as learned linear transformations. A language model might have a weight matrix that transforms 768-dimensional word embeddings into 3072-dimensional hidden representations. The network learns the optimal transformation through training on text data.
+
+\section{Calculus for Neural Networks}
+
+\subsection{The Gradient Concept}
+
+Neural networks learn by computing gradients—measures of how a function changes when its inputs change. Gradients tell us which direction to adjust parameters to improve performance.
+
+\subsection{Gradient of Scalar Function with Respect to Scalar}
+
+For a scalar function $f(x)$ with respect to a scalar variable $x$ at value $x_0$, the gradient is simply the derivative from calculus:
+
+\begin{equation}
+\left(\frac{df(x)}{dx}\right)_{x_0} = \lim_{h \to 0} \frac{f(x_0 + h) - f(x_0)}{h}
+\end{equation}
+
+\subsection{Practical Gradient Computation}
+
+For practical computation, we don't need to remember calculus formulas. We can approximate the derivative by choosing a small value $h$ (such as 0.0001) and computing:
+
+\begin{equation}
+\frac{df(x)}{dx} \bigg|_{x_0} \approx \frac{f(x_0 + h) - f(x_0)}{h}
+\end{equation}
+
+\textbf{Example:} Let $f(x) = x^2$ and compute the gradient at $x_0 = 0.25$ with $h = 0.0001$:
+
+\begin{equation}
+f(x_0 + h) = (0.25 + 0.0001)^2 = 0.06255001
+\end{equation}
+
+\begin{equation}
+f(x_0) = (0.25)^2 = 0.0625
+\end{equation}
+
+\begin{equation}
+\frac{df}{dx}\bigg|_{x_0} \approx \frac{0.06255001 - 0.0625}{0.0001} = 0.5001
+\end{equation}
+
+This approximates the true answer of $0.5$ excellently. This numerical differentiation approach, while inefficient for training large models, provides intuition for what gradients measure: the rate of change of the function.
+
+\subsection{Chain Rule}
+\label{sec:chain-rule}
+
+The chain rule is fundamental to backpropagation in neural networks. If $y = g(x)$ is a scalar function of $x$, and $h(y)$ is a scalar function of $y$, then:
+
+\begin{equation}
+\label{eq:chain-rule}
+\frac{dh(y)}{dx}\bigg|_{x_0} = \frac{dh(y)}{dy}\bigg|_{y_0} \cdot \frac{dy}{dx}\bigg|_{x_0}
+\end{equation}
+
+where $y_0 = g(x_0)$.
+
+\textbf{Example:} Let $y = x^2$ and $h(y) = \ln y$. To compute $\frac{dh}{dx}$ at $x_0 = 0.25$ with $h = 0.0001$:
+
+First, compute $y_0 = (0.25)^2 = 0.0625$.
+
+Compute $\frac{dh}{dy}$:
+\begin{equation}
+\frac{h(y_0 + h) - h(y_0)}{h} = \frac{\ln(0.0625 + 0.0001) - \ln(0.0625)}{0.0001} \approx 16
+\end{equation}
+
+Compute $\frac{dy}{dx}$:
+\begin{equation}
+\frac{g(x_0 + h) - g(x_0)}{h} = \frac{(0.2501)^2 - (0.25)^2}{0.0001} \approx 0.5001
+\end{equation}
+
+Apply chain rule:
+\begin{equation}
+\frac{dh}{dx}\bigg|_{x_0} \approx 16 \times 0.5001 = 8.0016
+\end{equation}
+
+The true answer is $8$, so our approximation is excellent.
+
+In neural networks, the chain rule allows gradients to flow backward through layers. If layer 2's output depends on layer 1's output, which depends on layer 1's weights, we use the chain rule to compute how the final loss depends on those weights.
+
+\subsection{Scalar Functions of Vectors}
+\label{sec:scalar-vector-function}
+
+A scalar function of a vector $\mathbf{z}$ maps a vector to a single scalar value. Example: the dot product $f(\mathbf{z}) = \mathbf{w}^T \cdot \mathbf{z}$ where $\mathbf{w}^T = [w_1 \; w_2 \; ... \; w_K]$ is a constant row vector.
+
+This function is scalar-valued because the dot product of two vectors produces a scalar.
+
+\subsection{Gradient with Respect to Vectors}
+
+The gradient of a scalar function $f(\mathbf{z})$ with respect to vector $\mathbf{z}$ is a vector of the same shape as $\mathbf{z}$:
+
+\begin{equation}
+\nabla_{\mathbf{z}} f(\mathbf{z}) = \begin{bmatrix}
+\frac{\partial f}{\partial z_1} \\
+\frac{\partial f}{\partial z_2} \\
+\vdots \\
+\frac{\partial f}{\partial z_k}
+\end{bmatrix}
+\end{equation}
+
+Each element $\frac{\partial f}{\partial z_i}$ is computed as the derivative of $f$ with respect to $z_i$ (treating other elements as constants), which we already know how to compute.
+
+The gradient vector points in the direction of steepest increase of the function. In optimization, we move in the opposite direction (negative gradient) to minimize the function.
+
+\subsection{Scalar Functions of Matrices}
+
+A scalar function of a matrix $\mathbf{A}$ maps a matrix to a single scalar. In neural networks, the loss function is often a scalar function of the weight matrices.
+
+Example: Let $\mathbf{A}$ be a variable matrix of shape $(m, n)$, $\mathbf{c}$ be a constant column vector of shape $(n, 1)$, and $\mathbf{p}$ be a constant probability vector of shape $(m, 1)$ with $p_i \in \{0, 1\}$. Define:
+
+\begin{equation}
+f(\mathbf{A}) = H(\mathbf{p}, \sigma(\mathbf{Ac}))
+\end{equation}
+
+This composes cross-entropy $H$ with SoftMax $\sigma$ applied to the matrix-vector product $\mathbf{Ac}$. The result is a scalar that measures how well the matrix $\mathbf{A}$ transforms vector $\mathbf{c}$ to match the target distribution $\mathbf{p}$.
+
+\subsection{Gradient with Respect to Matrices}
+
+The gradient of scalar function $f(\mathbf{A})$ with respect to matrix $\mathbf{A}$ is a matrix of the same shape as $\mathbf{A}$. For a $(3, 3)$ matrix:
+
+\begin{equation}
+\nabla_{\mathbf{A}} f(\mathbf{A}) = \begin{bmatrix}
+\frac{\partial f}{\partial A_{11}} & \frac{\partial f}{\partial A_{12}} & \frac{\partial f}{\partial A_{13}} \\
+\frac{\partial f}{\partial A_{21}} & \frac{\partial f}{\partial A_{22}} & \frac{\partial f}{\partial A_{23}} \\
+\frac{\partial f}{\partial A_{31}} & \frac{\partial f}{\partial A_{32}} & \frac{\partial f}{\partial A_{33}}
+\end{bmatrix}
+\end{equation}
+
+Each element $\frac{\partial f}{\partial A_{ij}}$ indicates how the function changes when that specific weight changes, computed using the same numerical approximation method.
+
+In training neural networks, we compute gradients of the loss with respect to all weight matrices, then update each weight by moving slightly in the negative gradient direction. This gradient descent process iteratively improves the model's performance.
+
+\section{The Method of Lagrange Multipliers}
+\label{sec:lagrange-multipliers}
+
+Up to this point, we have discussed gradients in the context of \textbf{unconstrained optimization}—finding the best parameters by simply following the gradient "downhill." However, in many Generative AI applications, we must find the best parameters while satisfying specific constraints. For this, we need the method of Lagrange Multipliers, which we discuss in this section. 
+
+Let us first understand the intuition behind the method. Suppose we want to find the minimum value of a scalar function of a vector (Section~\ref{sec:scalar-vector-function}) $f(\mathbf{x})$ subject to a hard constraint $g(\mathbf{x}) = c$. We cannot simply find where the gradient of $f(\mathbf{x})$ is zero (the unconstrained minimum), because that optimal point might lie somewhere forbidden, outside the region defined by our constraint.
+
+To solve this, we must think geometrically.
+
+\begin{figure}[htbp]
+    \centering
+     \includegraphics[width=0.7\textwidth]{images/level_curves_gradient.png}
+    \caption{Visualizing a scalar function $f$ using level curves. Each curve connects points of equal value. The gradient vectors $\nabla f$ (arrows) always point in the direction of steepest ascent (and $-\nabla f$ in the direction of steepest descent) and are everywhere perpendicular to the level curves.}
+    \label{fig:level_curves_gradients}
+\end{figure}
+
+\textbf{Step 1: The Landscape (Level Curves)}
+Imagine $f(\mathbf{x})$ represents the altitude of a terrain. We can visualize this terrain using \textbf{level curves} (or contour lines). A level curve (Figure~\ref{fig:level_curves_gradients}) is a line connecting all points with the same height. If you walk along a level curve, your elevation does not change.
+
+\textbf{Step 2: The Path (The Constraint)}
+The constraint equation $g(\mathbf{x}) = c$ (Figure~\ref{fig:lagrange-multipliers-geometry}) defines a specific path through this terrain. We are forced to walk only along this path. Imagine our goal is to find the lowest point (point $\mathbf{x}$ where the $f(\mathbf{x})$ value is minimum) that lies on this specific path.
+
+\textbf{Step 3: The "Kissing" Condition}
+Imagine walking along the path $g(\mathbf{x})=c$.
+\begin{itemize}
+    \item If the path crosses a level curve of $f$, you are moving from a higher elevation to a lower one. This means you have not reached the minimum yet; you can keep walking in that direction to lower your elevation.
+    \item You stop lowering your elevation only when the path stops crossing level curves and instead runs \textit{along} one.
+\end{itemize}
+This occurs exactly where the constraint curve $g(\mathbf{x})=c$ just touches—or \textbf{"kisses"}—a level curve of $f(\mathbf{x})$. At this precise point of tangency, the path and the level curve share a \textbf{common tangent line}.
+
+\textbf{Step 4: From Tangents to Gradients}
+How do we express "common tangents" mathematically? We use gradients.
+Recall a fundamental property of the gradient vector $\nabla f$: \textit{The gradient is always perpendicular (normal) to the level curve.}
+\begin{itemize}
+    \item If the level curve of $f$ and the constraint curve $g$ are tangent (share a line), then their perpendicular vectors (normals) must be parallel.
+    \item Therefore, at the optimal point, the gradient of the cost $\nabla f$ must be parallel to the gradient of the constraint $\nabla g$.
+\end{itemize}
+
+We can express "parallel vectors" by stating that one is a scalar multiple of the other:
+\begin{equation}
+\nabla f(\mathbf{x}) = \lambda \cdot \nabla g(\mathbf{x})
+\end{equation}
+The scalar $\lambda$ is the \textbf{Lagrange Multiplier}. 
+
+\textbf{Step 5: The Lagrangian}
+We can bundle this entire geometric argument into a single equation. We define the Lagrangian $\mathcal{L}$:
+\begin{equation}
+\mathcal{L}(\mathbf{x}, \lambda) = f(\mathbf{x}) - \lambda \cdot (g(\mathbf{x}) - c)
+\end{equation}
+If we take the gradient of $\mathcal{L}$ with respect to $\mathbf{x}$ and set it to the zero vector, we get $\nabla f - \lambda \nabla g = \mathbf{0}$, which recovers our parallel gradient condition. If we differentiate with respect to $\lambda$, we recover the constraint $g(\mathbf{x}) = c$. Thus, minimizing $\mathcal{L}$ solves the constrained optimization problem.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.85\linewidth]{images/lagrange_multipliers.png}
+    \caption{
+    Geometric interpretation of the Method of Lagrange Multipliers.
+    Shown are level curves of the objective function $f(\mathbf{x})$, labeled
+    $f = c_1, c_2, ...$, together
+    with a constraint curve $g(\mathbf{x}) = c$.
+    The constrained minimum $\mathbf{x}^\ast$ occurs at the point where the constraint
+    curve is tangent to a level curve of $f$.
+    At this point, the gradients $\nabla f(\mathbf{x}^\ast)$ and $\nabla g(\mathbf{x}^\ast)$ are
+    collinear along the blue arrow, illustrating the necessary optimality condition
+    $\nabla f(\mathbf{x}^\ast) = \lambda \nabla g(\mathbf{x}^\ast)$.
+    }
+    \label{fig:lagrange-multipliers-geometry}
+\end{figure}
+
+
+\subsection{Worked Example: Minimizing KL Divergence}
+
+To see the Method of Lagrange Multipliers in action, let's solve a fundamental problem in Generative AI: proving that a model's predicted distribution $\mathbf{q}$ is most "accurate" when it perfectly matches the true distribution $\mathbf{p}$.
+
+\textbf{The Problem:} 
+Find the probability vector $\mathbf{q} = [q_1, q_2, \dots, q_K]^T$ that minimizes the KL divergence (Section~\ref{sec:kl-divergence}):
+\begin{equation}
+f(\mathbf{q}) = D_{KL}(\mathbf{p} \| \mathbf{q}) = \sum_{i=1}^{K} p_i \ln \frac{p_i}{q_i}
+\end{equation}
+subject to the constraint that $\mathbf{q}$ must be a valid probability distribution (it must sum to 1):
+\begin{equation}
+g(\mathbf{q}) = \sum_{i=1}^{K} q_i = 1
+\end{equation}
+
+\textbf{1. Formulate the Lagrangian:}
+We combine our objective function $f(\mathbf{q})$ and our constraint $g(\mathbf{q}) = 1$ using the multiplier $\lambda$:
+\begin{equation}
+\mathcal{L}(\mathbf{q}, \lambda) = \sum_{i=1}^{K} (p_i \ln p_i - p_i \ln q_i) + \lambda \left( \sum_{i=1}^{K} q_i - 1 \right)
+\end{equation}
+
+\textbf{2. Find the Stationary Point:}
+We take the partial derivative of the Lagrangian with respect to an individual element $q_i$. Note that in the summation, only the $i^{th}$ term depends on $q_i$:
+\begin{equation}
+\frac{\partial \mathcal{L}}{\partial q_i} = - \frac{p_i}{q_i} + \lambda
+\end{equation}
+Setting this to zero gives the optimality condition:
+\begin{equation}
+\frac{p_i}{q_i} = \lambda \implies q_i = \frac{p_i}{\lambda}
+\end{equation}
+
+\textbf{3. Solve for $\lambda$ using the Constraint:}
+We plug our result back into the original constraint $\sum q_i = 1$:
+\begin{equation}
+\sum_{i=1}^{K} \frac{p_i}{\lambda} = 1 \implies \frac{1}{\lambda} \sum_{i=1}^{K} p_i = 1
+\end{equation}
+Since $\mathbf{p}$ is a probability distribution, we know $\sum p_i = 1$. Therefore, $1/\lambda = 1$, which means $\lambda = 1$.
+
+\textbf{Conclusion:}
+Substituting $\lambda = 1$ back into our equation for $q_i$, we find:
+\begin{equation}
+q_i = p_i
+\end{equation}
+This mathematically proves that to minimize the "distance" (divergence) from a target distribution, the optimal strategy for a generative model is to assign probabilities exactly equal to the target values. While this may seem intuitive, the Method of Lagrange Multipliers provides the rigorous proof that ensures our loss functions, such as Cross-Entropy (\ref{sec:cross-entropy}), actually drive the model toward the correct answer.
+
+\section{Tensors: Generalizing to Higher Dimensions}
+
+\subsection{Tensor Definition}
+
+Tensors generalize scalars, vectors, and matrices to arbitrary dimensions. A tensor is simply an array of numbers with zero or more dimensions:
+
+\begin{itemize}
+\item 0-dimensional tensor: scalar
+\item 1-dimensional tensor: vector
+\item 2-dimensional tensor: matrix
+\item 3-dimensional tensor: could represent an RGB image (height × width × color channels)
+\item 4-dimensional tensor: could represent a batch of images (batch\_size × height × width × channels)
+\end{itemize}
+
+\subsection{Tensor Shape and Visualization}
+
+Consider a 3-dimensional tensor with shape $(3, 2, 5)$. This can be visualized in multiple ways:
+
+\textbf{As stacked matrices:} Three matrices of shape $(2, 5)$ stacked along the first dimension.
+
+\textbf{As a grid:} A $3 \times 2$ grid where each cell contains a vector of length 5.
+
+Both visualizations are valid—tensors can be conceptualized in whatever way best suits the problem. The tensor contains $3 \times 2 \times 5 = 30$ total elements, arranged in a 3-dimensional structure.
+
+\subsection{Tensors in Generative AI}
+
+Tensors are ubiquitous in modern AI:
+
+\textbf{Transformer models:} Process sequences as 3D tensors (batch\_size, sequence\_length, embedding\_dimension)
+
+\textbf{Image models:} Process images as 4D tensors (batch\_size, height, width, channels)
+
+\textbf{Attention patterns:} Stored as 4D tensors (batch\_size, num\_heads, sequence\_length, sequence\_length)
+
+Modern deep learning frameworks (PyTorch, TensorFlow) provide efficient tensor operations that run on GPUs, enabling parallel processing of these high-dimensional structures. Understanding tensor shapes and operations is essential for implementing and debugging generative AI systems.
+
+\section{Conclusion}
+
+This chapter has covered the minimal mathematical foundations needed to understand generative AI systems. We've progressed from simple scalars to high-dimensional tensors, from basic dot products to matrix operations, and from simple derivatives to gradients of complex functions.
+
+The key insights to retain are:
+
+\textbf{Representation:} Vectors and tensors represent data—words become embeddings, images become pixel arrays, and probability distributions become vectors.
+
+\textbf{Transformation:} Matrices implement learned transformations that map inputs to outputs through layers of a neural network.
+
+\textbf{Similarity:} Dot products measure similarity and attention, enabling models to find relevant information and make analogies.
+
+\textbf{Optimization:} Gradients point the way to improvement, allowing models to learn from billions of examples through backpropagation.
+
+\textbf{Probability:} SoftMax and cross-entropy connect continuous computations to discrete decisions, enabling generation of text, images, and other structured outputs.
+
+These mathematical tools, while relatively simple individually, combine to enable the remarkable capabilities of modern generative AI. As we proceed through subsequent chapters, we'll see how these foundations support specific architectures like transformers, training procedures like supervised learning and reinforcement learning, and applications from text generation to image synthesis.
+
+The mathematics of generative AI is fundamentally accessible—it builds on familiar concepts and can be understood through concrete examples and numerical computation. With this foundation in place, we're ready to explore how these mathematical operations combine to create systems that can write, draw, code, and reason.
