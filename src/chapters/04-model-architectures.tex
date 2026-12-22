@@ -307,6 +307,7 @@ the result is passed to the residual connection and LayerNorm.
 
 % ============================================================
 \section{Multi-Layer Perceptron (Feedforward Network)}
+\label{sec:mlp}
 % ============================================================
 
 After self-attention aggregates information \emph{across} positions, each
@@ -1180,8 +1181,20 @@ of its \emph{total} parameter count.
 
 \begin{figure}[htbp]
     \centering
-    \includegraphics[width=0.7\textwidth]{images/moe.png}
-    \caption{Mixture of Experts}
+    \includegraphics[width=\textwidth]{images/moe.png}
+    \caption{A Mixture-of-Experts layer. (a) One token: after normalization,
+    the router scores the token against each of the $E$ experts, selects the
+    top $K$, and turns their scores into gate weights with a softmax. Only the
+    selected experts are computed; their outputs, each in $\mathbb{R}^{h}$,
+    are weighted and summed, the output of an optional shared expert is added
+    with weight 1, and the result is added to the input through the residual
+    connection. (b) A sequence of four tokens with $E=4$ and $K=2$: the score
+    matrix $\mathbf{S}$ is computed in one multiplication, each row chooses
+    its own two experts, tokens are grouped by expert (dispatch), each expert
+    processes its group, and the weighted results are returned to their
+    tokens (combine). The groups have different sizes, which is why load
+    balancing matters. The shared expert and residual connection are omitted
+    in (b).}
     \label{fig:mixture_of_experts}
 \end{figure}
 
@@ -1194,21 +1207,127 @@ Transformer~\cite{fedus2022switch}, two in Mixtral~\cite{jiang2024mixtral}), so 
 total number of parameters scales with $E$, enabling a much larger effective
 model capacity for a given computational budget.
 
-Formally, let $\mathbf{x}$ be the input to an MoE layer and let $f_i(\cdot)$
-denote expert $i$. The router has a learned weight vector $\mathbf{w}_i$ for each expert and
-computes one score per expert:
+\textbf{Shapes.} Routing is done separately for each token. Let
+$\mathbf{x} \in \mathbb{R}^{h}$ be the hidden state of one token at the input
+of the MoE layer, after the layer's normalization
+(Figure~\ref{fig:mixture_of_experts}a), and let
+$f_i : \mathbb{R}^{h} \to \mathbb{R}^{h}$ denote expert $i$. Each expert is an
+ordinary feedforward network of the kind described in Section~\ref{sec:mlp}
+(in current models a SwiGLU block, Section~\ref{sec:modern-decoder}): it
+expands the token to an intermediate dimension $d_{ff}$ and projects it back
+to $h$. The router has one learned weight vector
+$\mathbf{w}_i \in \mathbb{R}^{h}$ for each expert and computes one scalar
+score per expert:
 
 \begin{equation}
+\label{eq:moe-score}
 s_i = \mathbf{w}_i^\top \mathbf{x}, \qquad i = 1, \ldots, E
 \end{equation}
 
-and the top-$K$ experts are selected by their scores. The layer output is a
-weighted sum over the selected experts:
+For a whole sequence $\mathbf{X} \in \mathbb{R}^{s \times h}$, whose rows are
+the $s$ tokens, the router vectors are stacked as the columns of a matrix
+$\mathbf{W}_g = [\mathbf{w}_1, \ldots, \mathbf{w}_E] \in \mathbb{R}^{h \times E}$,
+and all the scores are computed in one matrix multiplication:
 
 \begin{equation}
-\text{MoE}(\mathbf{x})
-= \sum_{i \in \text{Top-}K} \frac{e^{s_i}}{\sum_{j \in \text{Top-}K} e^{s_j}} f_i(\mathbf{x})
+\label{eq:moe-score-matrix}
+\mathbf{S} = \mathbf{X}\mathbf{W}_g \in \mathbb{R}^{s \times E}
 \end{equation}
+
+Row $t$ of $\mathbf{S}$ holds the $E$ scores of token $t$. The router is
+small: it has $hE$ parameters, far fewer than a single expert.
+
+\textbf{Selecting the experts.} Top-$K$ selection is not a matrix operation.
+It is applied to each row of $\mathbf{S}$ separately and returns, for each
+token, the $K$ largest scores and the indices of the experts they belong to.
+Deep learning frameworks provide a dedicated kernel for it (for example
+\texttt{torch.topk}), and because $E$ is small, from 8 to a few hundred, it
+costs little next to the matrix multiplications around it. Let
+$\mathcal{T}_t$ be the set of $K$ experts chosen for token $t$. The gate
+weights are a softmax over the chosen scores only, and the layer output is
+the weighted sum of the chosen experts' outputs:
+
+\begin{equation}
+\label{eq:moe-output}
+g_{t,i} = \frac{e^{s_{t,i}}}{\sum_{j \in \mathcal{T}_t} e^{s_{t,j}}}
+\quad (i \in \mathcal{T}_t), \qquad
+\text{MoE}(\mathbf{x}_t) = \sum_{i \in \mathcal{T}_t} g_{t,i}\, f_i(\mathbf{x}_t)
+\end{equation}
+
+The experts outside $\mathcal{T}_t$ are not computed at all for token $t$,
+which is where the savings come from. The output has the same shape as the
+input, $\mathbb{R}^{h}$, so it enters the residual connection exactly as the
+output of a dense feedforward layer would. This is the form used by Mixtral,
+which writes the gate as $\text{Softmax}(\text{TopK}(\mathbf{x}\mathbf{W}_g))$
+with the unselected scores set to $-\infty$~\cite{jiang2024mixtral}. Other
+models differ in the details. The Switch Transformer computes the softmax over
+all $E$ experts and multiplies each selected expert's output by its
+probability without renormalizing~\cite{fedus2022switch}. DeepSeek-V3 applies
+a sigmoid to each score and then normalizes the scores of the selected
+experts so they sum to one~\cite{deepseek2024v3}.
+
+\textbf{Dispatch, compute, combine.} Because each token chooses its own
+experts, tokens in the same sequence take different paths through the layer,
+and each expert receives a different subset of the tokens
+(Figure~\ref{fig:mixture_of_experts}b). A forward pass over a sequence
+therefore has three steps, shown in Algorithm~\ref{alg:moe}.
+
+\begin{algorithm}[tbp]
+\caption{MoE layer forward pass over a sequence}
+\label{alg:moe}
+\begin{algorithmic}[1]
+\Require normalized input $\mathbf{X} \in \mathbb{R}^{s \times h}$;
+    router $\mathbf{W}_g \in \mathbb{R}^{h \times E}$; experts $f_1, \ldots, f_E$
+\State $\mathbf{S} \leftarrow \mathbf{X}\mathbf{W}_g$
+    \Comment{scores, $s \times E$}
+\State $(\mathbf{V}, \mathbf{I}) \leftarrow \text{TopK}(\mathbf{S}, K)$ for each row
+    \Comment{values and expert indices, each $s \times K$}
+\State $\mathbf{G} \leftarrow \text{softmax}(\mathbf{V})$ for each row
+    \Comment{gate weights, $s \times K$}
+\State $\mathbf{Y} \leftarrow \mathbf{0} \in \mathbb{R}^{s \times h}$
+\For{$i = 1$ to $E$}
+    \State $R_i \leftarrow \{(t, k) : I_{t,k} = i\}$
+        \Comment{dispatch: the tokens routed to expert $i$}
+    \State $\mathbf{O}_i \leftarrow f_i(\text{rows } t \text{ of } \mathbf{X} \text{ for } (t,k) \in R_i)$
+        \Comment{compute: $|R_i| \times h$}
+    \For{each $(t, k) \in R_i$}
+        \State $\mathbf{Y}_t \leftarrow \mathbf{Y}_t + G_{t,k} \cdot (\text{row of } \mathbf{O}_i \text{ for token } t)$
+            \Comment{combine}
+    \EndFor
+\EndFor
+\State \Return $\mathbf{Y}$
+\end{algorithmic}
+\end{algorithm}
+
+Dispatch is a gather, a permutation of rows that involves no arithmetic.
+The expert computation is ordinary matrix multiplication, but on matrices
+whose number of rows differs from expert to expert and from step to step.
+Combine scatters each result back to its token's position, scales it by the
+gate weight, and adds the $K$ contributions together. Implementations handle
+the varying group sizes in one of two ways. The Switch Transformer gives each
+expert a fixed buffer, its \emph{expert capacity}, equal to the number of
+tokens in the batch divided by $E$ and multiplied by a capacity factor;
+tokens beyond an expert's capacity are dropped, skipping that expert's
+computation and passing to the next layer through the residual
+connection~\cite{fedus2022switch}. Other systems use kernels that accept a
+different number of tokens for each expert, such as the Megablocks kernels
+used to serve Mixtral~\cite{jiang2024mixtral}. When the experts live on
+different devices, dispatch and combine become All-to-All exchanges between
+them (Section~\ref{sec:expert_parallelism}).
+
+\textbf{How the router learns.} Choosing the top $K$ is a discrete step and
+has no gradient: a small change in the scores leaves the choice unchanged
+until two scores cross. The router learns through the gate weights instead.
+The gradient of the loss with respect to $g_{t,i}$ flows through the softmax
+into the scores of the selected experts, raising the scores of experts whose
+outputs reduced the loss and lowering the others. As the Switch Transformer
+paper notes, it is the gate value that makes the router
+differentiable~\cite{fedus2022switch}. An expert that is not selected for a
+token receives no gradient from that token, and in the Mixtral form neither
+does its score. This creates a feedback loop: an expert that is chosen often
+is trained more, becomes more useful, and is chosen even more, while rarely
+chosen experts barely learn. Left alone, routing can collapse onto a few
+experts. The load-balancing methods described below counteract this.
 
 Two conceptual advances, both introduced in the DeepSeek line of models, have
 refined this picture further. The first concerns
@@ -1220,7 +1339,10 @@ knowledge decomposition: each expert specialises in a narrower domain, and the
 router can activate a more precise combination of capabilities for each token.
 Alongside fine-grained routed experts, a small number of \emph{shared experts}
 are activated for every token regardless of routing, handling common linguistic
-patterns that appear across all contexts. This reduces redundancy among routed
+patterns that appear across all contexts. With $N_s$ shared experts the layer output
+becomes $\mathbf{x}_t + \sum_{i=1}^{N_s} f^{(s)}_i(\mathbf{x}_t) + \sum_{i \in \mathcal{T}_t} g_{t,i} f_i(\mathbf{x}_t)$,
+where the first term is the residual connection~\cite{deepseek2024v3}
+(Figure~\ref{fig:mixture_of_experts}a shows one shared expert). This reduces redundancy among routed
 experts and allows them to specialise more aggressively. In DeepSeekMoE, which
 introduced both ideas, a 2B-parameter model matched a conventional MoE model
 with 1.5 times as much expert computation~\cite{dai2024deepseekmoe}.
@@ -1235,7 +1357,9 @@ can degrade model quality when weighted too heavily. An alternative approach
 introduces a small per-expert bias term that is updated dynamically based on
 observed load, without contributing to the gradient of the primary loss.
 Overloaded experts receive a bias that makes them slightly less likely to be
-selected; underloaded experts receive a bias in the opposite direction. Its authors report both better
+selected; underloaded experts receive a bias in the opposite direction. The bias is used only to choose the
+experts; the gate weights are still computed from the original
+scores~\cite{deepseek2024v3}. Its authors report both better
 model quality and better load balance than with an auxiliary
 loss~\cite{wang2024lossfree}, and DeepSeek-V3 adopted it for
 training~\cite{deepseek2024v3}.
