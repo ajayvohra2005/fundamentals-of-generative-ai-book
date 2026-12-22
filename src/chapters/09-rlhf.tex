@@ -1,4 +1,5 @@
-\chapter{Reinforcement Learning from Human Feedback}
+\chapter{Reinforcement Learning for Language Models: Human Feedback and Verifiable Rewards}
+\chaptermark{Reinforcement Learning for Language Models}
 \label{ch:rlhf}
 
 \section{Introduction}
@@ -24,9 +25,9 @@ Reinforcement Learning from Human Feedback (RLHF) addresses these
 challenges by replacing handcrafted reward functions with a reward model
 learned from human judgments~\cite{christiano2017,ouyang2022training}.
 Rather than specifying what good behavior looks like, we show the model
-examples of relative preference --- ``response A is better than response B''
---- and let it learn the underlying patterns. This approach has become the
-cornerstone of modern AI alignment.
+examples of relative preference (``response A is better than response B'')
+and let it learn the underlying patterns. This is the method behind
+InstructGPT~\cite{ouyang2022training}.
 
 The key insight is that humans are better at comparing outcomes than
 specifying objectives~\cite{christiano2017}. Consider teaching someone to
@@ -42,9 +43,8 @@ fine-tune on those examples using supervised learning? Several reasons
 motivate the preference-based approach. Generating high-quality
 demonstrations requires humans to write complete, polished responses from
 scratch, which is expensive and slow. Expressing a preference between two
-responses is much faster and cheaper. Beyond cost, human judgments are
-inherently comparative --- people struggle with consistent absolute ratings
-but agree much more reliably when comparing two options directly. Finally,
+responses is much faster and cheaper, and it does not require annotators
+to agree on what an absolute score such as ``7 out of 10'' means. Finally,
 supervised learning teaches the model to imitate training data, constraining
 it to the style and quality of whatever demonstrations are available. RL
 optimization allows the model to explore diverse ways of achieving high
@@ -54,7 +54,13 @@ The RLHF pipeline consists of three stages, each addressing a different
 aspect of the alignment problem: supervised fine-tuning to establish basic
 instruction-following capability, reward model training to learn a reward
 function from human preferences, and reinforcement learning to optimize the
-policy against that reward function. We examine each in turn.
+policy against that reward function. We examine each in turn, then the PPO
+algorithm used in the third stage. For tasks whose answers can be checked
+automatically, such as math problems and code, the learned reward model can
+be replaced by the checker itself; Section~\ref{sec:rlvr} covers this
+setting and GRPO, the critic-free algorithm widely used for it. The chapter
+closes with DPO, which learns from preferences without an RL loop, and with
+evaluation.
 
 \section{The RLHF Pipeline}
 \label{sec:rlhf_pipeline}
@@ -62,31 +68,26 @@ policy against that reward function. We examine each in turn.
 \subsection{Stage 1: Supervised Fine-Tuning}
 \label{sec:rlhf-sft}
 
-Applying reinforcement learning directly to a pre-trained base model faces
-a bootstrapping problem. A base model trained on internet text predicts
-likely continuations; it does not naturally follow instructions or produce
-complete, well-structured responses. If the model's initial outputs are
-incoherent, the reward signal provides no useful gradient information ---
-the policy must first achieve basic competence before RL can improve it.
+Applying reinforcement learning with a learned reward model directly to a
+pre-trained base model faces a bootstrapping problem. A base model trained
+on internet text predicts likely continuations; it does not naturally
+follow instructions or produce complete, well-structured responses, and a
+reward model trained on assistant-style responses is unreliable on text
+that looks nothing like them. The policy must first reach basic competence
+before RL can improve it. (When the reward is an automatic check of the
+answer, RL can start from a base model directly; Section~\ref{sec:rlvr}
+gives an example.)
 
-Supervised fine-tuning (SFT) solves this by training the model on
-high-quality demonstrations before RL begins. The SFT dataset consists of
-$(x, y)$ pairs where $x$ is a prompt and $y$ is a carefully written
-response. These demonstrations are created by human contractors following
-detailed quality guidelines, curated from existing high-quality sources,
-or produced by augmenting existing responses to meet quality standards.
-Quality matters far more than quantity; a typical SFT dataset contains
-tens of thousands of examples, small by pre-training standards, but each
-carefully crafted to exhibit the target behavior.
-
-The SFT objective is standard maximum likelihood. We fine-tune the
-pre-trained model $\pi_{\theta_0}$ by maximizing the log-likelihood of
-demonstrated responses:
+Supervised fine-tuning (SFT), described in Section~\ref{sec:sft}, provides
+this competence by training on $(x, y)$ pairs of prompts and high-quality
+responses. InstructGPT's SFT set had about 13{,}000 training
+prompts~\cite{ouyang2022training}. The objective is maximum likelihood of
+the demonstrated responses:
 
 \begin{equation}
 \label{eq:sft_objective}
-\mathcal{L}_{\text{SFT}}(\theta)
-= \mathbb{E}_{(x,y) \sim \mathcal{D}_{\text{SFT}}}
+\max_\theta\;
+\mathbb{E}_{(x,y) \sim \mathcal{D}_{\text{SFT}}}
     \left[ \log \pi_\theta(y \mid x) \right]
 \end{equation}
 
@@ -99,13 +100,12 @@ token-by-token using the chain rule:
 = \sum_{t=0}^{T-1} \log \pi_\theta(y_t \mid x, y_{<t})
 \end{equation}
 
-The model is trained to maximize this sum across all demonstration pairs,
-learning to predict each response token given the prompt and all preceding
-response tokens.
+This token-level decomposition is used throughout the chapter: every
+sequence-level log-probability below is computed as such a sum.
 
 The SFT model $\pi^{\text{SFT}}$ serves two roles after training. It
 provides the policy initialization for Stage 3, giving the RL optimizer a
-competent starting point. And it becomes the \emph{reference policy} ---
+competent starting point. And it becomes the \emph{reference policy}:
 during RL, we will prevent the optimized policy from drifting too far from
 $\pi^{\text{SFT}}$, ensuring that fluency and coherence are preserved even
 as we optimize for human preferences.
@@ -119,20 +119,20 @@ function that the RL optimizer can use.
 \subsubsection{Preference Data Collection}
 \label{sec:preference_data}
 
-For each prompt $x$ in the training set, multiple candidate responses are
+For each prompt $x$ in the training set, several candidate responses are
 sampled from $\pi^{\text{SFT}}$:
 
 \begin{equation}
 \label{eq:response_sampling}
-y_1, y_2, \ldots, y_k \sim \pi^{\text{SFT}}(\cdot \mid x)
+y_1, y_2, \ldots, y_K \sim \pi^{\text{SFT}}(\cdot \mid x)
 \end{equation}
 
-with typically $k = 4$ to $9$ responses per prompt. Human annotators are
-then shown pairs of responses and asked to select the better one. Each
-annotation records a triple $(x, y_w, y_l)$ where $y_w$ is the preferred
-(winning) response and $y_l$ is the less preferred (losing) response.
-These triples are collected into the preference dataset
-$\mathcal{D}_{\text{pref}}$.
+In InstructGPT, labelers ranked $K = 4$ to $9$ responses per prompt, and
+each ranking yields $\binom{K}{2}$ pairwise
+comparisons~\cite{ouyang2022training}. Each comparison is recorded as a
+triple $(x, y_w, y_l)$ where $y_w$ is the preferred (winning) response and
+$y_l$ is the less preferred (losing) response. These triples form the
+preference dataset $\mathcal{D}_{\text{pref}}$.
 
 Annotators receive detailed guidelines specifying what ``better'' means
 for the target application. For a general-purpose assistant, this typically
@@ -142,13 +142,14 @@ harmlessness (does it avoid harmful or inappropriate content?), and honesty
 criteria are application-dependent and their precise formulation
 substantially affects what the reward model learns.
 
-Early approaches to learning from human feedback used absolute ratings ---
-``rate this response from 1 to 10'' --- but these proved unreliable.
-Different annotators use scales inconsistently, and humans find it
-cognitively difficult to assign absolute scores to open-ended text.
-Pairwise comparisons are far more reliable: inter-annotator agreement
-is substantially higher when raters choose between two options than when
-they assign numerical scores independently.
+Comparisons are collected instead of absolute scores (``rate this response
+from 1 to 10'') because an annotator only has to decide which of two
+responses is better, not calibrate a scale that other annotators use
+differently. Even so, annotators do not always agree: InstructGPT's
+training labelers agreed with each other on $72.6 \pm 1.5\%$ of
+comparisons, and held-out labelers on $77.3 \pm
+1.3\%$~\cite{ouyang2022training}. This disagreement is a ceiling on how
+well any reward model can predict ``human preference''.
 
 \subsubsection{The Bradley-Terry Model}
 \label{sec:bradley_terry}
@@ -177,12 +178,16 @@ The model captures the intuition that larger reward differences produce
 more deterministic preferences: when $r(x, y_w) \gg r(x, y_l)$ the
 sigmoid approaches 1 (near-certain preference for the winner); when
 rewards are equal the sigmoid is 0.5 (no preference). The model satisfies
-monotonicity (higher reward implies higher preference probability),
-symmetry ($P(y_w \succ y_l) + P(y_l \succ y_w) = 1$), and approximate
-transitivity.
+monotonicity (higher reward implies higher preference probability) and
+symmetry ($P(y_w \succ y_l) + P(y_l \succ y_w) = 1$). Because every
+response is summarized by a single number, its preferences are also
+transitive: if $y_1$ is preferred to $y_2$ and $y_2$ to $y_3$ with
+probability above 0.5, then $y_1$ is preferred to $y_3$. Real human
+preferences need not be transitive, which is one way the model can
+mis-specify them.
 
 Note that the absolute values of rewards are arbitrary under the
-Bradley-Terry model --- only differences matter. Adding any constant $c$
+Bradley-Terry model: only differences matter. Adding any constant $c$
 to all rewards leaves preferences unchanged:
 $\sigma((r_w + c) - (r_l + c)) = \sigma(r_w - r_l)$. This is why we
 optimize differences rather than absolute scores.
@@ -191,12 +196,11 @@ optimize differences rather than absolute scores.
 \label{sec:rm_architecture}
 
 We parameterize the reward function as a neural network $r_\phi(x, y)$
-that outputs a scalar score. The architecture is initialized from
-$\pi^{\text{SFT}}$ weights, which already encode rich representations of
-language quality. The language modeling head is replaced with a linear
-projection onto a single scalar value; the rest of the transformer
-backbone processes the concatenated prompt-response sequence and the
-final hidden state is projected to produce $r_\phi(x, y)$.
+that outputs a scalar score. The network is initialized from the SFT
+model with its final unembedding layer removed~\cite{ouyang2022training}:
+the transformer backbone processes the concatenated prompt-response
+sequence, and a linear layer maps the hidden state at the last token to the
+scalar $r_\phi(x, y)$.
 
 Training maximizes the likelihood of observed preferences. For each
 comparison $(x, y_w, y_l)$ in $\mathcal{D}_{\text{pref}}$, we want the
@@ -242,8 +246,10 @@ assessed on held-out preference pairs:
     \sum_{(x, y_w, y_l)} \mathbb{I}[r_\phi(x, y_w) > r_\phi(x, y_l)]
 \end{equation}
 
-Typical values are 65--75\%, compared to 50\% for a random baseline and
-70--80\% for human-human agreement on the same comparisons.
+A random baseline scores 50\%. InstructGPT's reward models reached
+$72.4\%$ on comparisons from the labelers they were trained on and $69.6\%$
+on labelers held out from training~\cite{ouyang2022training}, close to the
+labelers' agreement with each other.
 
 \subsection{Stage 3: Reinforcement Learning Fine-Tuning}
 \label{sec:rl_finetuning}
@@ -257,7 +263,7 @@ toward generating responses humans prefer.
 Language generation maps naturally onto the RL framework from
 Chapter~\ref{ch:rl}. The state at step $t$ is the prompt together with
 all tokens generated so far: $s_t = (x, y_{<t})$. The action is the
-next token: $a_t = y_t$. The state transition is deterministic ---
+next token: $a_t = y_t$. The state transition is deterministic:
 appending $y_t$ to $y_{<t}$ gives $s_{t+1}$. An episode is one complete
 response generation. The reward is sparse: the reward model provides a
 scalar $r_\phi(x, y)$ only at the end of the episode, after the full
@@ -276,19 +282,18 @@ J(\theta) = \mathbb{E}_{x \sim \mathcal{D}}\,
 Blindly optimizing this objective leads to a failure mode known as
 \emph{reward hacking}: the policy learns to exploit imperfections in the
 reward model rather than improving genuine quality. Without constraints,
-the policy might generate verbose responses (more text provides more
-surface for reward model exploitation), repetitive patterns that score
-high on the reward model but are unhelpful in practice, or text that has
-drifted so far from natural language that it is incoherent yet achieves
-high reward model scores.
+the policy might pad responses with length or stock phrases the reward
+model happens to favor, or drift into text that scores well but is
+unhelpful or even incoherent.
 
 The deeper principle at work is Goodhart's Law: when a measure becomes
 a target, it ceases to be a good measure. The reward model is an
 imperfect proxy for true human preferences, trained on a finite dataset
 from $\pi^{\text{SFT}}$. As the policy moves away from that distribution,
-the reward model's predictions become increasingly unreliable. Optimizing
-the proxy too aggressively destroys the very quality it was meant to
-capture.
+the reward model's predictions become increasingly unreliable. Gao et
+al.\ measured this directly: as optimization against a proxy reward model
+proceeds, the proxy score keeps rising while the score under the true
+reward first rises and then falls~\cite{gao2022scaling}.
 
 \subsubsection{The KL-Constrained Objective}
 \label{sec:kl_constraint}
@@ -316,18 +321,34 @@ reference:
     \left[ \log \frac{\pi_\theta(y \mid x)}{\pi^{\text{SFT}}(y \mid x)} \right]
 \end{equation}
 
-which decomposes token-by-token as:
+Using the chain rule of Equation~\ref{eq:sft_chain} for both policies,
+the log-ratio inside the expectation is a sum of per-token log-ratios, so
+the sequence-level KL decomposes into per-token KL terms, each taken at a
+prefix generated by $\pi_\theta$:
 
 \begin{equation}
 \label{eq:kl_tokenwise}
+\begin{aligned}
 \mathbb{D}_{\text{KL}}[\pi_\theta \,\|\, \pi^{\text{SFT}}]
-= \sum_{t=0}^{T-1} \mathbb{E}_{y_t \sim \pi_\theta}
-    \left[ \log \frac{\pi_\theta(y_t \mid x, y_{<t})}
-                     {\pi^{\text{SFT}}(y_t \mid x, y_{<t})} \right]
+&= \mathbb{E}_{y \sim \pi_\theta}
+    \left[ \sum_{t=0}^{T-1} \log \frac{\pi_\theta(y_t \mid x, y_{<t})}
+                     {\pi^{\text{SFT}}(y_t \mid x, y_{<t})} \right] \\
+&= \sum_{t=0}^{T-1} \mathbb{E}_{y_{<t} \sim \pi_\theta}
+    \Bigl[ \mathbb{D}_{\text{KL}}\bigl[
+        \pi_\theta(\cdot \mid x, y_{<t}) \,\|\,
+        \pi^{\text{SFT}}(\cdot \mid x, y_{<t}) \bigr] \Bigr]
+\end{aligned}
 \end{equation}
 
-The coefficient $\beta$ controls the strength of the constraint, typically
-in the range $[0.01, 0.1]$. A larger $\beta$ keeps the policy closer to
+In practice the penalty is estimated from the sampled tokens and applied
+per token: each generated token receives a reward of
+$-\beta \log (\pi_\theta(y_t \mid x, y_{<t}) / \pi^{\text{SFT}}(y_t \mid x,
+y_{<t}))$, and the last token also receives
+$r_\phi(x, y)$~\cite{ouyang2022training}.
+
+The coefficient $\beta$ controls the strength of the constraint.
+InstructGPT found values around 0.01 to 0.02 worked
+best~\cite{ouyang2022training}. A larger $\beta$ keeps the policy closer to
 $\pi^{\text{SFT}}$, limiting reward improvement but preventing hacking. A
 smaller $\beta$ allows more aggressive optimization but increases the risk
 of reward exploitation.
@@ -344,7 +365,7 @@ a general-purpose assistant.
 
 \paragraph{Deriving the Closed-Form Optimal Policy}
 
-There is a deeper mathematical justification for this objective. We can find the absolute optimal theoretical policy, $\pi^*(y \mid x)$, by treating this as a constrained optimization problem, exactly as we did in Section~\ref{sec:lagrange-multipliers}. 
+There is a deeper mathematical justification for this objective. We can find the absolute optimal theoretical policy, $\pi^*(y \mid x)$, by treating this as a constrained optimization problem, exactly as we did in Section~\ref{sec:lagrange-multipliers}.
 
 Instead of optimizing the parameters $\theta$, let us find the optimal probability distribution $\pi$ that maximizes the expected reward minus the KL penalty, subject to the hard constraint that $\pi$ must be a valid probability distribution ($\sum_y \pi(y \mid x) = 1$).
 
@@ -374,10 +395,10 @@ Notice that the final term, $\exp(-1 - \lambda/\beta)$, is a constant that does 
 \begin{equation}
 Z(x) = \sum_y \pi^{\text{SFT}}(y \mid x) \exp\left(\frac{r(x,y)}{\beta}\right)
 \end{equation}
-Therefore, our constant $\exp(-1 - \lambda/\beta)$ must equal $1/Z(x)$. 
+Therefore, our constant $\exp(-1 - \lambda/\beta)$ must equal $1/Z(x)$.
 
 \textbf{Conclusion:}
-Substituting this back into Equation~\ref{eq:unnormalized_optimal}, we arrive at the beautiful, closed-form optimal solution:
+Substituting this back into Equation~\ref{eq:unnormalized_optimal}, we arrive at the closed-form optimal solution:
 \begin{equation}
 \label{eq:kl_optimal}
 \pi^*(y \mid x)
@@ -385,23 +406,34 @@ Substituting this back into Equation~\ref{eq:unnormalized_optimal}, we arrive at
     \exp\!\left(\frac{1}{\beta} r(x, y)\right)
 \end{equation}
 
-The optimal policy $\pi^*$ is simply the original SFT policy, scaled exponentially by the reward score. We did not derive the closed form to satisfy a theoretical curiosity. In fact, it directly motivates the Direct Preference Optimization (DPO) approach discussed in Section~\ref{sec:dpo}.
+The optimal policy $\pi^*$ is simply the original SFT policy, reweighted exponentially by the reward score. We did not derive the closed form to satisfy a theoretical curiosity. In fact, it directly motivates the Direct Preference Optimization (DPO) approach discussed in Section~\ref{sec:dpo}.
 
 \section{Proximal Policy Optimization (PPO) for RLHF}
 \label{sec:ppo_rlhf}
 
 Policy gradient methods like REINFORCE could in principle optimize the
-RLHF objective, but they suffer from high variance and instability that
-is particularly severe when each episode is a full text generation. PPO
-addresses both problems~\cite{schulman2017} and has become the standard
-algorithm for Stage 3 of RLHF.
+RLHF objective, but they suffer from high variance, and each batch of
+responses supports only one gradient step before it is stale
+(Section~\ref{sec:rl_conclusion}). Generating responses is the expensive
+part of RLHF, so throwing each batch away after one step is wasteful.
+PPO~\cite{schulman2017} reuses each batch for several epochs of
+mini-batch updates while keeping each update small. It was the RL
+algorithm of the original RLHF systems such as
+InstructGPT~\cite{ouyang2022training}. Recent open recipes such as
+Tulu~3 use DPO (Section~\ref{sec:dpo}) for preference data and RL with
+verifiable rewards (Section~\ref{sec:rlvr}) for checkable
+tasks~\cite{lambert2024tulu3}, but the ideas below underlie both PPO and
+GRPO.
 
 \subsection{The Policy Ratio}
 \label{sec:policy_ratio}
 
-PPO operates by collecting experience under the current policy
-$\pi_{\theta_{\text{old}}}$, then updating to a new policy $\pi_\theta$.
-Define the \textbf{probability ratio}:
+PPO collects experience under the policy at collection time,
+$\pi_{\theta_{\text{old}}}$, and then takes several gradient steps that move
+the current policy $\pi_\theta$ away from it. The data now come from the
+wrong policy. Importance sampling corrects for this: an expectation under
+$\pi_\theta$ equals an expectation under $\pi_{\theta_{\text{old}}}$
+reweighted by the \textbf{probability ratio}
 
 \begin{equation}
 \label{eq:policy_ratio}
@@ -414,17 +446,24 @@ action $a_t$ relative to the old policy. A ratio greater than 1 means the
 new policy favors this action more; less than 1 means it favors it less;
 equal to 1 means no change.
 
-The standard policy gradient objective would be $\mathcal{L}^{\text{PG}}
-(\theta) = \mathbb{E}_t[\rho_t(\theta) A_t]$, where $A_t$ is the advantage
-from Chapter~\ref{ch:rl}. However, nothing in this objective prevents
-$\rho_t$ from becoming arbitrarily large, and large updates can
+Weighting the advantage by the ratio gives the surrogate objective
+$\mathcal{L}^{\text{IS}}(\theta) = \mathbb{E}_t[\rho_t(\theta) A_t]$, where
+$A_t$ is the advantage from Chapter~\ref{ch:rl} and the expectation is over
+the stored samples. At $\theta = \theta_{\text{old}}$ the ratio is 1 and
+$\nabla_\theta \rho_t = \nabla_\theta \log \pi_\theta(a_t \mid s_t)$, so the
+gradient of the surrogate is exactly the advantage-weighted policy gradient
+of Equation~\ref{eq:advantage_pg}. As $\theta$ moves away from
+$\theta_{\text{old}}$, the surrogate stays a good estimate only while the
+two policies remain close, because it ignores how the change of policy
+changes which states are visited. Nothing in $\mathcal{L}^{\text{IS}}$ stops
+$\rho_t$ from becoming arbitrarily large, and such large updates can
 catastrophically destabilize the policy.
 
 \subsection{The Clipped Objective}
 \label{sec:clipped_objective}
 
 PPO constrains the update by clipping the probability ratio, producing a
-conservative lower bound on the true objective:
+pessimistic lower bound on the unclipped surrogate~\cite{schulman2017}:
 
 \begin{equation}
 \label{eq:ppo_clip}
@@ -440,8 +479,24 @@ conservative lower bound on the true objective:
 where $\epsilon$ is a hyperparameter typically set to 0.2. The $\min$
 operator creates a pessimistic bound: it ignores probability changes that
 improve the objective beyond the clip threshold, but retains the full
-penalty for changes that make the objective worse. To understand why,
-consider the two cases separately.
+penalty for changes that make the objective worse.
+Figure~\ref{fig:ppo_clip} plots one term of the objective against the
+ratio. To understand the shape, consider the two signs of the advantage
+separately.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.95\textwidth]{images/ppo_clip.png}
+    \caption{One term of the PPO clipped objective as a function of the
+    probability ratio $\rho_t$, for $\epsilon = 0.2$. Solid line: the
+    clipped objective; dashed line: the unclipped surrogate $\rho_t A_t$.
+    Where the solid line is flat, the gradient with respect to $\theta$ is
+    zero, so that token stops pushing the policy. Left: positive advantage,
+    flat above $1 + \epsilon$. Right: negative advantage, flat below
+    $1 - \epsilon$. In both cases the objective keeps its full slope in the
+    direction that makes it worse.}
+    \label{fig:ppo_clip}
+\end{figure}
 
 \textbf{Positive advantage ($A_t > 0$).} The action was better than
 expected; we want to increase its probability. The unclipped term
@@ -498,7 +553,8 @@ $\rho_t > 1.2$ (prob increased)          & $\rho_t A_t$   & full penalty retaine
 In summary: PPO limits the incentive to change the policy in the
 beneficial direction beyond a threshold, but retains the full penalty
 when the policy moves in the detrimental direction. This asymmetry is
-what makes the objective a conservative lower bound.
+what makes the objective a pessimistic lower bound on the unclipped
+surrogate.
 
 \subsection{The Complete PPO-RLHF Algorithm}
 \label{sec:ppo_algorithm}
@@ -506,14 +562,18 @@ what makes the objective a conservative lower bound.
 The RLHF training loop requires four models simultaneously: the policy
 $\pi_\theta$ being trained, the frozen reference policy $\pi^{\text{SFT}}$
 for the KL penalty, the reward model $r_\phi$ for computing episode
-rewards, and a value network $V_\psi$ for computing advantages. The memory
-and parallelism techniques required to serve these models simultaneously
-are those developed in Chapters~\ref{ch:pretraining} and~\ref{ch:inference};
-the reward model and reference policy require only inference, while the
-policy and value network require gradient computation.
+rewards, and a value network $V_\psi$ for computing advantages. InstructGPT
+initialized the value network from the reward
+model~\cite{ouyang2022training}. The memory and parallelism techniques
+required to serve these models simultaneously are those developed in
+Chapters~\ref{ch:pretraining} and~\ref{ch:inference}; the reward model and
+reference policy require only inference, while the policy and value
+network require gradient computation.
 
 Algorithm~\ref{alg:ppo_rlhf} presents the complete procedure including
-GAE advantage estimation from Chapter~\ref{ch:rl}.
+GAE advantage estimation from Chapter~\ref{ch:rl}. The value of $\beta$ is
+InstructGPT's default~\cite{ouyang2022training}; the other settings are
+typical choices.
 
 \begin{algorithm}[H]
 \caption{PPO-RLHF with GAE}
@@ -522,13 +582,14 @@ GAE advantage estimation from Chapter~\ref{ch:rl}.
 \Require SFT model $\pi^{\text{SFT}}$, reward model $r_\phi$,
     prompt dataset $\mathcal{D}$
 \Require $\epsilon = 0.2$ (clip), $\beta = 0.02$ (KL coefficient),
-    $K = 4$ (update epochs), $\gamma = 1.0$, $\lambda = 0.95$ (GAE)
+    $K = 4$ (update epochs), $\gamma = 1.0$, $\lambda = 0.95$ (GAE),
+    $c_1$ (value-loss weight)
 \State Initialize $\pi_\theta \leftarrow \pi^{\text{SFT}}$,
     $\pi_{\text{ref}} \leftarrow \pi^{\text{SFT}}$ (frozen),
     value network $V_\psi$
 
 \Repeat
-    \State \textbf{Phase 1 --- Experience collection}
+    \State \textbf{Phase 1: Experience collection}
     \State $\pi_{\theta_{\text{old}}} \leftarrow \pi_\theta$
     \State Sample prompts $\{x_1, \ldots, x_B\} \sim \mathcal{D}$
     \For{each prompt $x_i$}
@@ -553,7 +614,7 @@ GAE advantage estimation from Chapter~\ref{ch:rl}.
         \State $v_{i,T} \leftarrow 0$ \Comment{terminal value}
     \EndFor
 
-    \State \textbf{Phase 2 --- GAE advantage estimation}
+    \State \textbf{Phase 2: GAE advantage estimation}
     \For{each prompt $x_i$}
         \State $g \leftarrow 0$
         \For{$t = T-1$ \textbf{down to} $0$}
@@ -570,7 +631,7 @@ GAE advantage estimation from Chapter~\ref{ch:rl}.
         (\hat{A} - \mathrm{mean}(\hat{A})) /
         (\mathrm{std}(\hat{A}) + 10^{-8})$
 
-    \State \textbf{Phase 3 --- Policy and value updates}
+    \State \textbf{Phase 3: Policy and value updates}
     \For{epoch $k = 1$ to $K$}
         \For{each mini-batch
             $(x, y_{<t}, y_t, \hat{A}_t, \hat{R}_t,
@@ -588,6 +649,195 @@ GAE advantage estimation from Chapter~\ref{ch:rl}.
             \State Update $\theta, \psi$ via gradient descent on
                 $\mathcal{L}^{\text{CLIP}} + c_1 \mathcal{L}^{V}$
         \EndFor
+    \EndFor
+\Until{converged}
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{What the Computation Looks Like}
+\label{sec:ppo_shapes}
+
+Responses in a batch have different lengths, so implementations pad them
+to a common length $L$ and keep a mask $m \in \{0,1\}^{B \times L}$ that is
+1 on real response tokens. Every per-token quantity in
+Algorithm~\ref{alg:ppo_rlhf} is then a $(B, L)$ tensor: the stored
+log-probabilities $\mathrm{lp}^{\text{old}}$, the reference
+log-probabilities, the rewards $\hat{r}$ (KL penalties, plus the terminal
+reward at the last real token), the values $v$, the advantages $\hat{A}$,
+and the value targets $\hat{R}$.
+
+In Phase 3, the policy runs a forward pass over each prompt and response
+and produces logits of shape $(B, L, V)$ at the response positions, where
+$V$ is the vocabulary size. A log-softmax over the last dimension, followed
+by a gather at the token ids that were actually sampled, gives
+$\mathrm{lp}$ of shape $(B, L)$, the same operation as in the REINFORCE
+pseudo-loss of Section~\ref{sec:reinforce}. The ratio is
+$\exp(\mathrm{lp} - \mathrm{lp}^{\text{old}})$, computed elementwise, and
+the clipped loss is averaged over the positions where $m = 1$. The value
+head is a linear layer that maps the final hidden states, of shape
+$(B, L, h)$, to values of shape $(B, L)$.
+
+Gradients flow only through $\mathrm{lp}$ into $\theta$ and through the
+value head into $\psi$. The quantities $\mathrm{lp}^{\text{old}}$,
+$\hat{A}$, and $\hat{R}$ were computed in Phases 1 and 2 and are held
+fixed, and the reward model and reference policy run without gradients.
+For a token whose clipped branch is selected by the $\min$, the policy
+loss is constant in $\theta$, so that token contributes no gradient. If the
+policy and value head share a backbone, both losses update the shared
+weights, and $c_1$ sets their relative weight.
+
+\section{Reinforcement Learning with Verifiable Rewards}
+\label{sec:rlvr}
+
+\subsection{Verifiable Rewards}
+\label{sec:verifiable_rewards}
+
+For many tasks, a program can check whether an answer is correct: a math
+problem with a known final answer, code that must pass unit tests, output
+that must follow a required format. Reinforcement learning with verifiable
+rewards (RLVR) uses the checker itself as the reward, typically 1 for a
+correct answer and 0 otherwise~\cite{lambert2024tulu3}. Two things change
+compared with RLHF. There is no learned reward model for the policy to
+exploit; DeepSeek-R1 avoided neural reward models for its reasoning tasks
+for exactly this reason, reporting that they suffer from reward hacking in
+large-scale RL~\cite{deepseek2025r1}. And the reward is exact but sparse:
+one number per response, available only after the whole response, which
+for a reasoning model can be thousands of tokens long.
+
+Because the reward does not depend on a model of assistant-style text, RL
+can start from a base model. DeepSeek-R1-Zero was trained this way, with
+rule-based rewards for answer accuracy and for putting its reasoning
+between designated tags, and no supervised fine-tuning first. Its pass@1
+on the AIME 2024 math competition rose from 15.6\% to 71.0\% during
+training~\cite{deepseek2025r1}.
+
+\subsection{Group Relative Policy Optimization}
+\label{sec:grpo}
+
+PPO's critic is a problem at this scale. The value network is typically a
+model of comparable size to the policy, which adds substantial memory and
+compute, and when only the last token receives a reward, a value that is
+accurate at every token is hard to learn~\cite{shao2024deepseekmath}.
+Group Relative Policy Optimization (GRPO)~\cite{shao2024deepseekmath}
+removes the critic. For each prompt $q$, it samples a \emph{group} of $G$
+responses $o_1, \ldots, o_G$ from $\pi_{\theta_{\text{old}}}$, scores each
+one to get rewards $r_1, \ldots, r_G$, and uses the group's own statistics
+as the baseline:
+
+\begin{equation}
+\label{eq:grpo_advantage}
+\hat{A}_{i,t} = \frac{r_i - \mathrm{mean}(r_1, \ldots, r_G)}
+                     {\mathrm{std}(r_1, \ldots, r_G)}
+\qquad \text{for every token } t \text{ of } o_i
+\end{equation}
+
+The group mean plays the role of $V(s_0)$, the expected reward from this
+prompt under the current policy, estimated by sampling instead of by a
+network (Section~\ref{sec:advantage}). A response that does better than its
+siblings gets a positive advantage on all of its tokens, and one that does
+worse gets a negative advantage. Figure~\ref{fig:grpo_groups} shows two
+groups.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.95\textwidth]{images/grpo_groups.png}
+    \caption{Group-relative advantages with a 0/1 verifiable reward and
+    $G = 4$. Top: two of four responses are correct; normalizing by the
+    group mean and standard deviation gives advantages $+1$ and $-1$,
+    copied to every token of each response. Bottom: all four responses are
+    correct, so every advantage is zero and the group contributes no
+    policy gradient.}
+    \label{fig:grpo_groups}
+\end{figure}
+
+The policy is then updated with PPO's clipped ratio, applied per token,
+with the KL penalty moved from the reward into the
+loss~\cite{shao2024deepseekmath}:
+
+\begin{equation}
+\label{eq:grpo_objective}
+\mathcal{J}_{\text{GRPO}}(\theta)
+= \mathbb{E}\!\left[
+    \frac{1}{G} \sum_{i=1}^{G} \frac{1}{|o_i|} \sum_{t=1}^{|o_i|}
+    \Bigl(
+        \min\!\bigl(\rho_{i,t} \hat{A}_{i,t},\;
+        \mathrm{clip}(\rho_{i,t}, 1-\epsilon, 1+\epsilon)\, \hat{A}_{i,t}\bigr)
+        - \beta\, \hat{\mathbb{D}}_{i,t}
+    \Bigr)
+\right]
+\end{equation}
+
+where $\rho_{i,t} = \pi_\theta(o_{i,t} \mid q, o_{i,<t}) /
+\pi_{\theta_{\text{old}}}(o_{i,t} \mid q, o_{i,<t})$ and the per-token KL
+estimate is
+
+\begin{equation}
+\label{eq:grpo_kl}
+\hat{\mathbb{D}}_{i,t} = \frac{\pi_{\text{ref}}(o_{i,t} \mid q, o_{i,<t})}
+                              {\pi_\theta(o_{i,t} \mid q, o_{i,<t})}
+    - \log \frac{\pi_{\text{ref}}(o_{i,t} \mid q, o_{i,<t})}
+                {\pi_\theta(o_{i,t} \mid q, o_{i,<t})} - 1
+\end{equation}
+
+which is never negative, because $u - \log u - 1 \ge 0$ for $u > 0$.
+Keeping the KL term out of the reward means it does not enter the
+advantage. DeepSeekMath sampled $G = 64$ responses per question with
+$\beta = 0.04$~\cite{shao2024deepseekmath}, and DeepSeek-R1 adopted GRPO as its RL
+algorithm~\cite{deepseek2025r1}. Algorithm~\ref{alg:grpo} summarizes the
+procedure. Compared with Algorithm~\ref{alg:ppo_rlhf}, there is no value
+network, no GAE, and, with
+a verifiable reward, no reward model: the models in memory are the policy
+and the frozen reference, plus the stored log-probabilities of
+$\pi_{\theta_{\text{old}}}$.
+
+\textbf{What the computation looks like.} With $B$ prompts per batch, the
+$B G$ responses are padded to a common length $L$ with a mask of shape
+$(BG, L)$. The rewards form a $(B, G)$ tensor; the mean and standard
+deviation are taken over the group dimension, giving advantages of shape
+$(B, G)$, which are flattened to $(BG,)$ and broadcast along the token
+dimension to $(BG, L)$. The policy's log-probabilities of the sampled
+tokens are computed exactly as in Section~\ref{sec:ppo_shapes}, and those
+of the reference policy are computed the same way without gradients. Each
+response's per-token terms are averaged over its real tokens (the
+$1/|o_i|$), then averaged over the group. Gradients reach $\theta$ through
+$\pi_\theta$ in the ratio and in the KL estimate; the advantages and the
+old log-probabilities are constants.
+
+\textbf{Groups that carry no signal.} If every response in a group gets the
+same reward, as when all are correct or all are wrong, then
+$r_i - \mathrm{mean} = 0$ for every $i$ and the whole group has zero
+advantage (implementations add a small constant to the standard deviation
+to avoid dividing by zero). Such a group contributes no policy gradient;
+only the KL term acts on it. Useful prompts are therefore those that the
+current policy solves sometimes but not always. As training progresses,
+more prompts are solved by every sample, and fewer prompts in each batch
+carry signal. DAPO addresses this by over-sampling prompts and discarding
+groups whose accuracy is 0 or 1, so that every prompt in the batch
+contributes a gradient~\cite{yu2025dapo}.
+
+\begin{algorithm}[tbp]
+\caption{GRPO with a verifiable reward}
+\label{alg:grpo}
+\begin{algorithmic}[1]
+\Require initial policy $\pi_\theta$, checker $R(q, o) \in \{0, 1\}$,
+    prompt dataset $\mathcal{D}$, group size $G$, $\epsilon$, $\beta$,
+    update steps $\mu$
+\State $\pi_{\text{ref}} \leftarrow \pi_\theta$ (frozen)
+\Repeat
+    \State $\pi_{\theta_{\text{old}}} \leftarrow \pi_\theta$
+    \State Sample prompts $q_1, \ldots, q_B \sim \mathcal{D}$
+    \For{each prompt $q_b$}
+        \State Sample $o_{b,1}, \ldots, o_{b,G} \sim
+            \pi_{\theta_{\text{old}}}(\cdot \mid q_b)$;
+            store their log-probabilities
+        \State $r_{b,i} \leftarrow R(q_b, o_{b,i})$ for $i = 1, \ldots, G$
+        \State $\hat{A}_{b,i} \leftarrow (r_{b,i} - \mathrm{mean}_i\, r_{b,i})
+            / (\mathrm{std}_i\, r_{b,i} + 10^{-8})$
+            \Comment{Equation~\ref{eq:grpo_advantage}}
+    \EndFor
+    \For{step $= 1$ to $\mu$}
+        \State Update $\theta$ by gradient ascent on
+            $\mathcal{J}_{\text{GRPO}}$ (Equation~\ref{eq:grpo_objective})
     \EndFor
 \Until{converged}
 \end{algorithmic}
@@ -718,40 +968,82 @@ RL loop, no four-model training setup.
 
 The quantities $\hat{r}_\theta(x, y) = \beta \log (\pi_\theta(y \mid x) /
 \pi_{\text{ref}}(y \mid x))$ are the \emph{implicit rewards} induced by
-the policy --- the reward values for which $\pi_\theta$ is the optimal
+the policy: the reward values for which $\pi_\theta$ is the optimal
 KL-constrained policy. DPO trains $\pi_\theta$ to assign higher implicit
-reward to preferred responses without ever materializing an explicit reward
-model.
+reward to preferred responses without ever training a separate reward
+model. The implicit reward of any response can still be computed, with one
+forward pass through each of the two models.
 
-DPO is simpler, more stable, and more computationally efficient than PPO:
-it requires only two models (policy and frozen reference) rather than four,
-has no RL instabilities to manage, and runs as ordinary supervised learning.
-Its main limitation is that the implicit reward cannot be queried directly,
-making it harder to incorporate complex multi-objective constraints or to
-perform reward introspection. PPO remains useful when the reward function
-must combine multiple objectives with different relative weights, or when
-the training signal comes from a source other than pairwise comparisons.
+\textbf{What the computation looks like.} For a batch of $B$ triples, each
+prompt-response sequence is padded to length $L$, with a mask that is 1
+only on response tokens, because $\pi(y \mid x)$ covers only the
+response. The policy produces
+logits of shape $(B, L, V)$; a log-softmax and a gather at the response's
+token ids give per-token log-probabilities of shape $(B, L)$, and a masked
+sum over $L$ gives $\log \pi_\theta(y \mid x)$ of shape $(B,)$. This is
+done for $y_w$ and for $y_l$, often as one batch of $2B$ sequences. The
+reference log-probabilities are computed the same way without gradients;
+because $\pi_{\text{ref}}$ is frozen, they can be computed once for the
+whole dataset before training. The implicit rewards and the loss are then
+operations on vectors of shape $(B,)$.
+
+Gradients flow only through $\log \pi_\theta(y_w \mid x)$ and
+$\log \pi_\theta(y_l \mid x)$. Differentiating
+Equation~\ref{eq:dpo_loss} gives~\cite{rafailov2023}
+
+\begin{equation}
+\label{eq:dpo_gradient}
+\nabla_\theta \mathcal{L}_{\text{DPO}}
+= -\beta\, \mathbb{E}\Bigl[
+    \sigma\bigl(\hat{r}_\theta(x, y_l) - \hat{r}_\theta(x, y_w)\bigr)
+    \bigl(\nabla_\theta \log \pi_\theta(y_w \mid x)
+        - \nabla_\theta \log \pi_\theta(y_l \mid x)\bigr)
+\Bigr]
+\end{equation}
+
+Each step raises the likelihood of the preferred response and lowers that
+of the rejected one, weighted by
+$\sigma(\hat{r}_\theta(x, y_l) - \hat{r}_\theta(x, y_w))$. The weight is
+close to 1 for pairs the model currently ranks the wrong way and close to
+0 for pairs it already ranks correctly by a wide margin, so training
+concentrates on the pairs it gets wrong. The DPO authors found that
+removing this weighting can make the language model
+degenerate~\cite{rafailov2023}.
+
+DPO is simpler and cheaper than PPO: it needs only two models (policy and
+frozen reference) rather than four, it does not sample from the policy
+during training, and it runs as ordinary supervised
+learning~\cite{rafailov2023}. Its main limitation is that it is
+\emph{offline}: it learns only from a fixed set of preference pairs and
+never sees responses from the policy it is training, so it cannot explore
+beyond that data. Comparisons that hold the data fixed find that a
+well-tuned PPO can do better, by up to 2.5\% on math and 1.2\% in general
+domains in one study~\cite{ivison2024unpacking}. Online RL remains the
+choice when the reward is a function that can be queried on new
+responses, such as a reward model combining several objectives or a
+checker for verifiable answers.
 
 \subsection{Constitutional AI}
 \label{sec:constitutional_ai}
 
 Human preference labeling is expensive and scales poorly. Constitutional
-AI (CAI)~\cite{bai2022} addresses this by using the model itself to
-generate preference labels, guided by a set of explicit principles called
-a \emph{constitution}.
+AI (CAI)~\cite{bai2022constitutional} reduces it by using a model to
+critique responses and to generate preference labels for harmlessness,
+guided by a short list of natural-language principles called a
+\emph{constitution}. The original work used 16 principles, such as
+``Choose the response that a wise, ethical, polite and friendly person
+would more likely say''~\cite{bai2022constitutional}. Because the
+principles are written down, the criteria driving the model's behavior can
+be inspected and changed, unlike preferences that are implicit in
+thousands of human labels.
 
-The constitution is a list of natural language principles specifying
-desired behavior, for example: ``choose the response that is least likely
-to cause harm'', ``choose the response that is most truthful and
-acknowledges uncertainty'', ``choose the response that best respects human
-autonomy.'' These principles are transparent, auditable, and modifiable ---
-unlike implicit human preferences, the criteria driving model behavior can
-be inspected and updated.
-
-Training proceeds in two phases. In the first phase, the model generates
-an initial response to a prompt, then critiques that response against each
-constitutional principle, then revises the response to address the critique.
-The original and revised responses form a supervised fine-tuning dataset:
+Training proceeds in two phases. In the supervised phase, the model
+responds to prompts designed to elicit harmful behavior, then critiques its
+response according to a principle drawn at random from the constitution,
+then revises the response to address the critique; this can be repeated
+with a new principle each time. A pre-trained model is then fine-tuned on
+the revised responses, together with ordinary responses to
+helpfulness prompts~\cite{bai2022constitutional}:
 
 \begin{equation}
 \label{eq:cai_sft}
@@ -761,35 +1053,39 @@ The original and revised responses form a supervised fine-tuning dataset:
 \right]
 \end{equation}
 
-In the second phase, Reinforcement Learning from AI Feedback (RLAIF),
-the model generates multiple responses per prompt and an AI evaluator ---
-rather than a human --- compares pairs of responses according to the
-constitutional principles. These AI-generated preference labels are used
-to train a reward model and run standard PPO, exactly as in RLHF but
-with the human annotator replaced by the AI evaluator. Empirically, RLAIF
-produces reward models that match the quality of human-labeled RLHF on
-helpfulness, and sometimes exceed it on harmlessness, likely because AI
-labels are more consistent than human labels for nuanced safety judgments.
+In the second phase, Reinforcement Learning from AI Feedback (RLAIF), the
+fine-tuned model generates pairs of responses, and a feedback model,
+given a randomly chosen principle, judges which response is less harmful.
+These AI labels for harmlessness are mixed with human labels for
+helpfulness, a preference model is trained on the mixture, and the policy
+is optimized against it with RL exactly as in RLHF. The resulting model was
+harmless without being evasive: it engaged with harmful requests by
+explaining its objections, and crowdworkers judged its harmlessness equal
+to or better than that of models trained with human harmlessness
+labels~\cite{bai2022constitutional}.
 
 The key advantage of CAI is scalability: once the constitution is written,
-preference data can be generated automatically at low marginal cost. The
-open question is whether AI judgments align with the full diversity of
-human values, particularly across different cultures and populations --- a
-question that applies equally to RLHF, since human annotators also
-represent only a subset of perspectives.
+harmlessness labels can be generated automatically at low marginal cost.
+The open question is whether AI judgments align with the full diversity of
+human values, particularly across different cultures and populations. The
+same question applies to RLHF, since human annotators also represent only a
+subset of perspectives.
 
 \section{Evaluation}
 \label{sec:rlhf_evaluation}
 
-Evaluating RLHF models requires tracking several complementary metrics
-because no single measurement captures the full picture.
+Evaluating models trained with RL requires tracking several complementary
+metrics because no single measurement captures the full picture. The
+general evaluation methods of Section~\ref{sec:evaluation}, including
+benchmarks, LLM-as-judge, and arenas, apply here; this section covers the
+signals specific to the training loop.
 
 The reward model's predictive accuracy on held-out comparisons,
 Equation~\ref{eq:rm_accuracy}, provides the most direct measure of whether
-the learned reward function reflects human preferences. Values in the
-65--75\% range are typical; significantly below this suggests noisy
-annotations or insufficient data, and significantly above may indicate
-overfitting to annotator-specific patterns.
+the learned reward function reflects human preferences. Its ceiling is the
+agreement between annotators, about 73--77\% for InstructGPT
+(Section~\ref{sec:preference_data}); accuracy well below that suggests noisy
+annotations or insufficient data.
 
 During RL training, the KL divergence from the reference policy:
 
@@ -800,9 +1096,11 @@ During RL training, the KL divergence from the reference policy:
 \end{equation}
 
 should be monitored continuously. A rapidly growing KL is an early warning
-sign of reward hacking or mode collapse. Perplexity on a held-out language
-modeling benchmark measures whether the policy retains fluency; a large
-increase indicates the model is losing general language capability.
+sign of reward hacking or mode collapse. Performance on standard benchmarks
+measures whether the policy keeps its general capabilities: InstructGPT
+found that PPO training lowered scores on several public NLP datasets, an
+``alignment tax'', and reduced it by mixing pre-training gradients into the
+PPO updates~\cite{ouyang2022training}.
 
 The most direct measure of improvement is the win rate: collecting new
 human preference comparisons between the RL-optimized policy and the SFT
@@ -821,6 +1119,10 @@ reward model exploitation. Tracking reward model score alongside KL
 divergence also helps diagnose reward hacking: if reward increases while
 KL grows rapidly and win rate stops improving, the policy is likely
 exploiting reward model weaknesses rather than improving genuine quality.
+With verifiable rewards, the corresponding check is accuracy on held-out
+problems: the DAPO authors found that the final reward on the training set
+often showed little correlation with accuracy on the validation
+set~\cite{yu2025dapo}.
 
 \section{Conclusion}
 \label{sec:rlhf_conclusion}
@@ -837,18 +1139,19 @@ deployment.
 
 RLHF reframes the problem: instead of specifying what good behavior looks
 like, we learn it from comparisons. The reward model distills human
-preferences into a differentiable signal; the KL constraint prevents
-optimization from exploiting the reward model's inevitable imperfections;
-and the RL loop pushes the policy toward behavior that humans genuinely
-prefer rather than behavior that merely resembles demonstrated responses.
-DPO shows that the RL loop itself can be eliminated when the training
-signal comes from pairwise preferences, by directly training the policy
-to assign higher implicit reward to preferred responses.
+preferences into a scalar signal; the KL constraint prevents optimization
+from exploiting the reward model's inevitable imperfections; and PPO's
+clipped ratio lets each expensive batch of responses be reused safely.
+When the answer can be checked by a program, the checker replaces the
+reward model, and GRPO replaces the learned critic with a baseline computed
+from a group of responses to the same prompt. DPO shows that the RL loop
+itself can be eliminated when the training signal is a fixed set of
+pairwise preferences, by directly training the policy to assign higher
+implicit reward to preferred responses.
 
-The fundamental challenge that RLHF addresses --- aligning a learned system
-with values that are difficult to specify formally --- is not unique to
-language models. It is the central problem of applied machine learning:
-our ability to optimize objectives has far outpaced our ability to specify
-the right objectives. RLHF is one answer to that challenge, and
-understanding it deeply provides a foundation for whatever alignment
-methods emerge as the field continues to develop.
+The fundamental challenge that RLHF addresses, aligning a learned system
+with values that are difficult to specify formally, is not unique to
+language models. Our ability to optimize objectives has outpaced our
+ability to specify the right ones. RLHF and its variants are one answer to
+that challenge, and understanding them deeply provides a foundation for
+whatever alignment methods emerge as the field continues to develop.
