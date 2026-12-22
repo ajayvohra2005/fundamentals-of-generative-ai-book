@@ -210,7 +210,8 @@ a fixed range, it simply removes uncontrolled drift. Note that in the equations
 above, LayerNorm is applied \emph{after} the residual addition (post-norm).
 Modern large language models typically apply it \emph{before} the sublayer
 (pre-norm), which further improves training stability at scale and is the
-convention used in the decoder architectures described later in this chapter.
+convention used in modern decoder architectures
+(Section~\ref{sec:modern-decoder}).
 
 % ============================================================
 \section{Multi-Head Self-Attention: The Core Mechanism}
@@ -342,6 +343,9 @@ it the two linear layers would collapse into a single linear transformation
 and the expansion would provide no additional expressive power. The MLP
 accounts for roughly two-thirds of a transformer layer's parameters, with
 the attention projection matrices accounting for the remaining third.
+This is the feedforward network of the original transformer and of BERT. Most
+current decoder models use a gated variant, SwiGLU, described in
+Section~\ref{sec:modern-decoder}.
 
 
 \section{Pre-training Encoder Models: Masked Language Modeling}
@@ -550,6 +554,12 @@ one another, preserving per-image independence. This removes distortion complete
 improves training efficiency (no wasted compute on padding short images to a fixed
 length), and at inference time allows resolution to be adjusted freely to trade
 cost against performance.
+
+Patch-based transformers are not limited to understanding images. The same
+design can also generate them: the Diffusion Transformer replaces the
+convolutional network used in earlier diffusion models with a transformer that
+operates on image patches~\cite{peebles2023scalable}. Chapter~\ref{ch:flow-models}
+returns to this architecture once flow models have been introduced.
 
 \section{Transformer Decoder Architecture}
 
@@ -878,6 +888,7 @@ from a few thousand tokens to hundreds of thousands in production models.
 
 % ------------------------------------------------------------
 \subsection{Grouped-Query Attention and Multi-Head Latent Attention}
+\label{sec:gqa-mla}
 % ------------------------------------------------------------
 
 A separate bottleneck emerges at inference time. Autoregressive generation
@@ -957,6 +968,47 @@ latent per token while recovering full-rank representations at query time. Both
 are motivated by the same constraint, memory bandwidth at inference. Both still
 attend to every previous token; unlike sparse or approximate attention methods,
 they change what is cached, not which tokens are attended to.
+
+% ------------------------------------------------------------
+\subsection{Beyond Full Attention}
+\label{sec:beyond-full-attention}
+% ------------------------------------------------------------
+
+FlashAttention makes attention faster, and GQA and MLA make its cache smaller,
+but none of them changes the underlying cost: every token still attends to every
+earlier token, so the computation grows with the square of the sequence length.
+Three families of ideas reduce this cost. Each gives up some of full attention's
+ability to look up any earlier token exactly, in exchange for a cost that grows
+roughly linearly with sequence length.
+
+\textbf{Sliding-window attention.} Each token attends only to the most recent
+$W$ tokens, so the cost per token is fixed at $W$ rather than growing with the
+sequence. Information from further back is not lost entirely: because each
+layer looks back $W$ tokens, earlier information can still reach a token
+indirectly through the stack of layers. Mistral 7B combines sliding-window
+attention with GQA to handle long sequences at reduced inference
+cost~\cite{jiang2023mistral}.
+
+\textbf{Sparse attention.} Instead of a fixed window, the model chooses which
+earlier tokens each query attends to. DeepSeek's Native Sparse Attention (NSA)
+compresses blocks of earlier tokens into coarse summaries, which keep a view of
+the whole context, and selects a small number of individual tokens for
+detailed attention~\cite{yuan2025nsa}. Because the selection is learned during
+pretraining, NSA models match or exceed full-attention models on its authors'
+benchmarks while running substantially faster on 64K-token sequences.
+
+\textbf{State-space models and hybrids.} A state-space model such as
+Mamba~\cite{gu2023mamba} replaces attention with a recurrent update: each token
+updates a fixed-size state, and the state carries information forward, much like
+the recurrent networks of Chapter~\ref{ch:introduction}, but with a
+hardware-aware algorithm that makes training fast. Mamba's key change is to make
+the update depend on the current token, so the model can choose what to keep and
+what to forget. Its cost grows linearly with sequence length, and its inference
+throughput is about five times that of a transformer. Because a fixed-size state
+cannot store everything it has seen, earlier models of this kind had not matched
+attention on language~\cite{gu2023mamba}. \emph{Hybrid} models therefore keep
+some attention layers: Jamba interleaves transformer and Mamba layers, adds MoE
+layers, and handles contexts of up to 256K tokens~\cite{lieber2024jamba}.
 
 % ------------------------------------------------------------
 \subsection{Rotary Position Embeddings (RoPE)}
@@ -1116,6 +1168,7 @@ architectural changes).
 
 % ------------------------------------------------------------
 \subsection{Mixture of Experts (MoE)}
+\label{sec:moe}
 % ------------------------------------------------------------
 
 A fundamental tension in language model design is that larger models
@@ -1194,6 +1247,102 @@ parameters~\cite{kimi2025k2}: fine-grained
 expert decomposition improves specialisation; shared experts handle common
 knowledge; dynamic bias-based load balancing maintains efficiency without
 quality penalties.
+
+% ------------------------------------------------------------
+\subsection{Putting It Together: The Modern Decoder Layer}
+\label{sec:modern-decoder}
+% ------------------------------------------------------------
+
+The layer described at the start of this chapter follows the original
+transformer. Current decoder-only models keep its overall shape (attention
+followed by a feedforward network, each with a residual connection) but change
+several of its parts. The LLaMA paper, for example, lists its changes from the
+original design: normalizing the input of each sublayer rather than its output,
+using the RMSNorm normalization function, replacing the ReLU feedforward network
+with SwiGLU, and replacing absolute position embeddings with
+RoPE~\cite{touvron2023llama}. Table~\ref{tab:modern-decoder} summarizes these
+changes together with the attention and expert designs from the previous
+sections.
+
+\begin{table}[htbp]
+\centering
+\caption{From the original transformer layer to a typical modern decoder
+layer.}
+\label{tab:modern-decoder}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{5.2cm}}
+\hline
+\textbf{Component} & \textbf{Original transformer} & \textbf{Typical modern decoder} \\
+\hline
+Normalization placement & After each sublayer (post-norm) & Before each sublayer (pre-norm) \\
+Normalization function & LayerNorm & RMSNorm \\
+Feedforward network & ReLU (GeLU in BERT), hidden size $4h$ & SwiGLU, three matrices, hidden size $\tfrac{8}{3}h$ \\
+Position information & Added to the input embeddings & RoPE, applied inside every attention layer \\
+Attention heads & Multi-head attention & GQA or MLA \\
+Feedforward capacity & Dense & Dense, or mixture of experts \\
+\hline
+\end{tabular}
+\end{table}
+
+\textbf{Pre-norm.} In the post-norm layer of Section~\ref{sec:encoder},
+normalization is applied after each residual addition. A pre-norm layer
+normalizes only the input to each sublayer and leaves the residual path
+untouched:
+
+\begin{equation}
+\mathbf{X}' = \mathbf{X} + \text{MultiHeadAttention}(\text{Norm}(\mathbf{X})),
+\qquad
+\mathbf{X}'' = \mathbf{X}' + \text{FFN}(\text{Norm}(\mathbf{X}'))
+\end{equation}
+
+Because the residual path is now a plain sum from the first layer to the last,
+gradients reach the early layers without passing through any normalization.
+Xiong et al.\ showed that pre-norm transformers have well-behaved gradients at
+initialization and can be trained without the learning-rate warm-up stage that
+post-norm transformers need~\cite{xiong2020prelayer}.
+
+\textbf{RMSNorm.} RMSNorm~\cite{zhang2019rmsnorm} simplifies LayerNorm by
+dropping the mean subtraction and the shift $\boldsymbol{\beta}$, keeping only
+a rescaling by the root mean square of the $h$ features:
+
+\begin{equation}
+\text{RMSNorm}(\mathbf{x}) =
+    \boldsymbol{\gamma} \odot
+    \frac{\mathbf{x}}{\sqrt{\frac{1}{h}\sum_{j=1}^{h} x_j^2 + \epsilon}}
+\end{equation}
+
+Its authors found that it performs comparably to LayerNorm while reducing
+running time by 7\% to 64\% across the models they tested.
+
+\textbf{SwiGLU feedforward.} A gated linear unit multiplies two linear
+projections of the input elementwise, after passing one of them through a
+nonlinearity~\cite{shazeer2020glu}. SwiGLU uses the Swish function (also called
+SiLU), $\text{Swish}(u) = u \cdot \sigma(u)$, where $\sigma$ is the sigmoid:
+
+\begin{equation}
+\text{FFN}_{\text{SwiGLU}}(\mathbf{Z}) =
+    \big(\text{Swish}(\mathbf{Z}\mathbf{W}^1) \odot \mathbf{Z}\mathbf{W}^3\big)\,
+    \mathbf{W}^2
+\end{equation}
+
+The gate $\text{Swish}(\mathbf{Z}\mathbf{W}^1)$ decides, for each hidden unit,
+how much of the other projection $\mathbf{Z}\mathbf{W}^3$ to let through.
+Shazeer found that such gated variants improve quality over ReLU and GeLU
+feedforward layers~\cite{shazeer2020glu}. Because SwiGLU has three weight
+matrices instead of two, LLaMA shrinks the hidden size from $4h$ to
+$\tfrac{2}{3} \cdot 4h = \tfrac{8}{3}h$~\cite{touvron2023llama}, so
+$\mathbf{W}^1, \mathbf{W}^3 \in \mathbb{R}^{h \times \frac{8}{3}h}$ and
+$\mathbf{W}^2 \in \mathbb{R}^{\frac{8}{3}h \times h}$. The parameter count is
+unchanged, $3 \cdot \tfrac{8}{3}h^2 = 8h^2$ compared with $2 \cdot 4h^2 = 8h^2$,
+so the feedforward network still holds about two-thirds of a dense layer's
+parameters.
+
+\textbf{Attention, position, and experts.} The remaining changes are the ones
+described earlier in this section. RoPE (Section~\ref{sec:rope}) is applied to
+the queries and keys inside every attention layer; GQA or MLA
+(Section~\ref{sec:gqa-mla}) shrinks the KV cache; and in MoE models
+(Section~\ref{sec:moe}) the dense feedforward network is replaced by a router
+and a set of experts.
 
 % ------------------------------------------------------------
 \subsection{Multimodal Architectural Innovations}
