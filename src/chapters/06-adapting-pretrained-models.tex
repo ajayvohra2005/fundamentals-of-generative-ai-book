@@ -5,8 +5,8 @@
 \label{sec:adapt_intro}
 
 A pre-trained generative model encodes an enormous amount of general
-knowledge --- language structure, reasoning patterns, factual associations,
-stylistic conventions --- acquired from training on vast and diverse data.
+knowledge (language structure, reasoning patterns, factual associations,
+stylistic conventions) acquired from training on vast and diverse data.
 This generality is the source of its value: the same model can answer
 questions, write code, summarize documents, and translate between languages.
 It is also the source of its limitation: a model trained to approximate a
@@ -14,40 +14,39 @@ broad distribution rarely excels at any particular corner of it.
 
 Adapting a pre-trained model to a specific task, domain, or use case means
 moving it from general competence toward specialized excellence. Every
-technique explored in this chapter is a way of doing that --- and every
+technique explored in this chapter is a way of doing that, and every
 technique confronts the same fundamental tension. The knowledge that makes
 the model useful for the target task is entangled with the knowledge that
 makes it useful for everything else. Push the model too hard toward
 specialization and it loses the generality that made it worth adapting in
-the first place. This phenomenon --- \emph{catastrophic forgetting} --- is
-not a bug to be patched but a structural constraint that shapes every
-adaptation decision. Understanding it is the thread that runs through the
-entire chapter.
+the first place. This phenomenon, \emph{catastrophic forgetting}, is not a
+bug to be patched but a structural constraint that shapes every adaptation
+decision. Understanding it is the thread that runs through the entire
+chapter.
 
 The techniques available fall into two families. The first adapts the
 \emph{input}: prompt engineering and retrieval-augmented generation guide
 the model toward desired behavior by changing what it is shown, leaving its
 parameters entirely untouched. Because no parameters change, catastrophic
-forgetting is impossible --- but so is teaching the model genuinely new
+forgetting is impossible, but so is teaching the model genuinely new
 behaviors or deeply internalizing domain knowledge. The second family adapts
 the \emph{model}: fine-tuning updates parameters through additional training
 on task-specific data, trading some degree of generality for specialized
 capability. The risk of forgetting is real but manageable, particularly
-with parameter-efficient methods that constrain how much the parameters can
-change.
+with parameter-efficient methods that limit how much the model can change.
 
 The chapter proceeds as follows. Section~\ref{sec:prompt_engineering} covers
-prompt engineering --- zero-shot, few-shot, and chain-of-thought approaches.
+prompt engineering: zero-shot, few-shot, and chain-of-thought approaches.
 Section~\ref{sec:rag} covers retrieval-augmented generation. Together these
 represent the input-adaptation family. Section~\ref{sec:sft} covers supervised
-fine-tuning, and Section~\ref{sec:peft} covers parameter-efficient fine-tuning,
-centering on LoRA as the most theoretically transparent and practically
-dominant method. Section~\ref{sec:forgetting} addresses catastrophic
-forgetting directly, since it bears on the design of any fine-tuning
-approach. Section~\ref{sec:adaptation_practice} closes with practical
-guidance on combining these techniques. Alignment training --- the
+fine-tuning, including distillation from a stronger model, and
+Section~\ref{sec:peft} covers parameter-efficient fine-tuning, centering on
+LoRA as the most widely used method. Section~\ref{sec:forgetting} addresses
+catastrophic forgetting directly, since it bears on the design of any
+fine-tuning approach. Section~\ref{sec:adaptation_practice} closes with
+practical guidance on combining these techniques. Alignment training, the
 specialization of fine-tuning concerned with making models safe, honest,
-and helpful rather than merely capable --- is the subject of
+and helpful rather than merely capable, is the subject of
 Chapter~\ref{ch:rlhf}.
 
 \section{Prompt Engineering: Adapting the Input}
@@ -98,7 +97,7 @@ next step is few-shot prompting.
 \label{sec:few_shot}
 
 Few-shot prompting provides the model with a small number of
-input-output examples --- typically one to ten --- before presenting the
+input-output examples (typically one to ten) before presenting the
 actual query. The model infers the task structure from the examples and
 applies it to the new input.
 
@@ -128,42 +127,48 @@ Several principles govern effective few-shot prompting. Example quality
 matters more than quantity: a few clear, representative examples outperform
 many noisy ones. The examples should cover different sub-cases within the
 task, including edge cases, to improve generalization. Format consistency
-is critical --- the model learns the output format as much as the task
-itself, so every example must follow identical formatting. Interestingly,
-research has shown that few-shot learning is remarkably robust to label
-noise: incorrect labels in examples often still improve performance over
-zero-shot prompting, because the model learns the task structure even from
-imperfect demonstrations.
+is critical, because the model learns the output format as much as the
+task itself, so every example must follow identical formatting.
+Surprisingly, the labels in the examples matter less than one might expect.
+Min et al.\ found that replacing the correct labels with random ones barely
+hurts performance on classification and multiple-choice
+tasks~\cite{min2022rethinking}. What the examples mostly convey is the set of
+possible labels, the kind of input to expect, and the format of the answer.
 
-One to three examples often suffice for simple tasks or capable models.
-Three to five is a reasonable default for most classification and extraction
-tasks. Beyond ten examples, returns diminish sharply, and the practical
-constraint of the model's context window begins to bind. When you find
-yourself wanting many more examples than the context window allows, this
-is a strong signal to consider fine-tuning instead.
+For short-context models, three to five examples is a reasonable default for
+most classification and extraction tasks. Models with long context windows
+change this picture. With hundreds or thousands of examples in the prompt,
+\emph{many-shot} prompting continues to improve performance across a wide
+range of tasks and can perform comparably to fine-tuning, although the cost
+of every request grows with the number of examples~\cite{agarwal2024manyshot}.
+When you find yourself wanting more examples than the context window or the
+per-request cost allows, that is a strong signal to consider fine-tuning
+instead.
 
 \subsection{Chain-of-Thought Prompting}
 \label{sec:cot}
 
 Chain-of-thought prompting encourages models to generate intermediate
-reasoning steps before producing a final answer. This technique
-substantially improves performance on tasks requiring multi-step reasoning,
-arithmetic, or logical inference.
+reasoning steps before producing a final answer~\cite{wei2022chain}. This
+technique substantially improves performance on tasks requiring multi-step
+reasoning, arithmetic, or logical inference.
 
 The key insight is that autoregressive generation is conditioned on all
 previously generated tokens. By generating reasoning steps explicitly, the
 model creates a scratchpad of intermediate results that subsequent generation
-can depend on --- effectively extending working memory beyond what a single
+can depend on, effectively extending working memory beyond what a single
 forward pass can maintain implicitly. This allows the model to break complex
 problems into sub-problems, maintain intermediate results, and catch
 inconsistencies during reasoning.
 
-Two variants exist. \emph{Zero-shot chain-of-thought} simply appends
-``Think step by step'' or equivalent instruction to the prompt. This alone
-is often sufficient for mathematical reasoning and logical inference.
-\emph{Few-shot chain-of-thought} provides examples that include explicit
-reasoning steps, teaching the model both what to do and how to structure
-the reasoning.
+Two variants exist. \emph{Few-shot chain-of-thought} provides examples that
+include explicit reasoning steps, teaching the model both what to do and how
+to structure the reasoning; with just eight such examples, a 540-billion-parameter
+model reached state-of-the-art accuracy on the GSM8K math
+benchmark~\cite{wei2022chain}. \emph{Zero-shot chain-of-thought} simply adds an
+instruction such as ``Let's think step by step'' to the prompt. On its own,
+this phrase raised one model's accuracy on the MultiArith arithmetic benchmark
+from 17.7\% to 78.7\%~\cite{kojima2022large}.
 
 \textbf{Example (zero-shot CoT).}
 \begin{verbatim}
@@ -172,16 +177,23 @@ Which vehicle requires a larger down payment?
 Vehicle A costs $40,000 with a 30% down payment required.
 Vehicle B costs $50,000 with a 20% down payment required.
 
-Think step by step.
+Let's think step by step.
 \end{verbatim}
 
 Without the chain-of-thought instruction, models frequently attempt to
 answer directly and make errors in mental arithmetic. With it, the model
 computes each down payment explicitly (Vehicle A: \$12,000; Vehicle B:
 \$10,000) and arrives at the correct comparison. The trade-off is increased
-latency and token cost --- the reasoning steps consume context and take
+latency and token cost, because the reasoning steps consume context and take
 time to generate. Use chain-of-thought selectively for tasks where
 reasoning quality matters more than speed.
+
+\textbf{Reasoning models.} Models trained with reinforcement learning to
+reason, as described in Chapter~\ref{ch:core-concepts}, produce long chains of
+thought on their own, including checking and revising their work, without
+being prompted to~\cite{deepseek2025r1}. For these models the ``think step by
+step'' instruction adds little; chain-of-thought prompting matters most for
+models without such training.
 
 \subsection{Best Practices}
 \label{sec:prompting_best_practices}
@@ -196,11 +208,15 @@ rather than successes. Treat prompts as code: version them, test changes
 before deployment, and monitor performance over time.
 
 Prompt security deserves particular attention in production systems.
-Prompt injection --- where user-provided content contains instructions
-that override the system prompt --- is a real attack vector. Clearly
-separate instructions from user-provided data using delimiters, validate
-inputs before including them in prompts, and design prompts with the
-assumption that user input may be adversarial.
+\emph{Prompt injection}, where content in the prompt contains instructions
+that override the system's own, is a real attack vector. The instructions
+need not come from the user. When a system places retrieved documents, web
+pages, or emails in the prompt, as the RAG systems of the next section do,
+an attacker can plant instructions in that content and wait for it to be
+retrieved~\cite{greshake2023indirect}. Clearly separate instructions from
+untrusted data using delimiters, validate inputs before including them in
+prompts, and design systems on the assumption that any text the model reads
+may be adversarial; no complete defense is yet known.
 
 \section{Retrieval-Augmented Generation}
 \label{sec:rag}
@@ -210,7 +226,7 @@ a fundamental limitation of pre-trained models: their knowledge is frozen
 at the time of training. RAG systems dynamically retrieve relevant
 information from external sources and include it in the prompt, enabling
 models to generate responses grounded in current, accurate, and often
-proprietary data --- without modifying any model parameters.
+proprietary data, without modifying any model parameters.
 
 \subsection{Architecture}
 \label{sec:rag_architecture}
@@ -218,8 +234,8 @@ proprietary data --- without modifying any model parameters.
 A RAG system has three components. The \emph{retriever} searches an
 external knowledge base for documents relevant to the user's query. The
 \emph{augmenter} combines retrieved documents with the query into a single
-prompt. The \emph{generator} --- the pre-trained model --- produces a
-response conditioned on this augmented prompt.
+prompt. The \emph{generator}, the pre-trained model, produces a response
+conditioned on this augmented prompt.
 Figure~\ref{fig:rag_architecture} shows this pipeline.
 
 \begin{figure}[htbp]
@@ -235,20 +251,20 @@ Figure~\ref{fig:rag_architecture} shows this pipeline.
 \end{figure}
 
 The system operates through two workflows. The \emph{ingestion workflow}
-runs offline: documents are collected, preprocessed, chunked into segments
-of typically 300--500 tokens, and indexed for retrieval. The \emph{query
-workflow} runs online for each user request: the query is used to retrieve
-relevant chunks, which are inserted into the prompt alongside the query,
-and the model generates a response. This architecture enables access to
-information updated after training, proprietary knowledge absent from
-training data, and source attribution that grounds generated claims in
-specific documents.
+runs offline: documents are collected, preprocessed, split into chunks
+(a few hundred tokens each is a common starting point), and indexed for
+retrieval. The \emph{query workflow} runs online for each user request: the
+query is used to retrieve relevant chunks, which are inserted into the prompt
+alongside the query, and the model generates a response. This architecture
+enables access to information updated after training, proprietary knowledge
+absent from training data, and source attribution that grounds generated
+claims in specific documents.
 
 \subsection{Retrieval Strategies}
 \label{sec:retrieval_strategies}
 
-The retriever is the most consequential component of a RAG system ---
-generating the right information determines whether the model can answer
+The retriever is the most consequential component of a RAG system:
+retrieving the right information determines whether the model can answer
 correctly. Three retrieval strategies exist, each with distinct trade-offs.
 Figure~\ref{fig:retrieval_comparison} compares them.
 
@@ -338,21 +354,28 @@ within the model's context window. Fixed-size chunks (every $n$ tokens)
 are simple but may split mid-sentence. Sentence- or paragraph-based
 chunks preserve semantic coherence. Sliding-window chunking with overlap
 ensures information near boundaries appears in multiple chunks, preventing
-retrieval gaps. Typical production systems use 300--500 token chunks with
-10--20\% overlap.
+retrieval gaps. Chunks of a few hundred tokens with a small overlap are a
+common starting point, to be tuned for each corpus.
 
 \textbf{Re-ranking.} Initial retrieval may return 20--100 candidates.
 A cross-encoder re-ranker then scores each candidate by jointly encoding
 the query and the candidate together, producing a more accurate relevance
-score than the bi-encoder used for initial retrieval. The top five to ten
-re-ranked candidates are included in the prompt. This two-stage pipeline
-balances the speed of approximate retrieval with the accuracy of
-cross-encoding.
+score than the separate query and document encodings used for initial
+retrieval. The top five to ten re-ranked candidates are included in the
+prompt. This two-stage pipeline balances the speed of approximate retrieval
+with the accuracy of cross-encoding.
 
-\textbf{Context window management.} Retrieved chunks, the user query, and
-space for the model's response must all fit within the context window.
-For long contexts, prioritize chunks by re-ranking score, use smaller
-chunks, or use models that support longer contexts.
+\textbf{Long context versus retrieval.} Context windows of 128K tokens or
+more~\cite{grattafiori2024llama3} make it possible to skip retrieval for a
+small corpus and place entire documents in the prompt. Long contexts have
+their own pitfalls, however. Models use information in a long prompt
+unevenly: performance is often highest when the relevant information is at
+the beginning or end of the context and drops significantly when it is in
+the middle~\cite{liu2023lost}. Every token in the prompt also adds to the cost
+and latency of every request. Retrieval therefore remains the better choice
+when the corpus is larger than the context window, when cost matters, or when
+the answer depends on a small part of a large collection. Whichever approach
+is used, put the most relevant material near the start or end of the prompt.
 
 \textbf{When RAG is most valuable.} RAG provides the most benefit when
 information changes frequently (news, prices, product details), when
@@ -370,7 +393,7 @@ While prompt engineering and RAG adapt the input to guide a fixed model,
 fine-tuning adapts the model itself by updating its parameters through
 additional training on task-specific data. This directly encodes task
 knowledge into the model's weights, enabling behaviors that cannot be
-elicited through prompting alone --- specialized output formats, domain
+elicited through prompting alone: specialized output formats, domain
 terminology, stylistic conventions, or reasoning patterns that lie outside
 the pre-training distribution.
 
@@ -410,55 +433,87 @@ Output: "Bonjour, comment allez-vous?"
 
 The training mixture spans many task types: summarization, question
 answering, classification, translation, mathematical reasoning, code
-generation, and more. The key finding is that models trained on a
-sufficiently diverse mixture of instructions generalize to tasks they
-were never explicitly trained on. A model instruction-tuned on translation
-and summarization can often perform well on entity extraction despite
-never seeing that task, because it has learned to parse and execute
-instructions in general rather than memorizing task-specific behaviors.
+generation, and more. The key finding is that a model trained on a
+sufficiently diverse mixture of instructions generalizes to \emph{types} of
+tasks it was never trained on. FLAN, a 137-billion-parameter model
+instruction-tuned on more than 60 tasks, outperformed zero-shot GPT-3 (175
+billion parameters) on 20 of 25 unseen tasks. Its ablations showed that the
+number of different training tasks is one of the keys to this
+generalization~\cite{wei2022flan}: the model learns to follow instructions in
+general rather than memorizing task-specific behaviors.
 
 Instruction-tuned models are dramatically better at zero-shot task
-performance than their base counterparts. When a zero-shot prompt fails,
-the likely cause is not that the model lacks the underlying capability
-but that the base model has not been trained to surface that capability
+performance than their base counterparts. When a zero-shot prompt fails
+on a base model, the likely cause is not that the model lacks the underlying
+capability but that it has not been trained to surface that capability
 through instruction following.
 
 \subsection{Data Requirements}
 \label{sec:sft_data}
 
-Effective fine-tuning requires data that is sufficient in quantity and
-high in quality. As a rough guide, 100--1000 examples can produce modest
-improvements on simple tasks; 10,000--100,000 examples are recommended for
-robust performance on complex tasks; beyond that, returns depend heavily
-on data quality and task difficulty. Importantly, quality dominates
-quantity: 1,000 carefully curated examples consistently outperform 10,000
-noisy ones. Data should be accurate, consistently formatted, representative
-of the inference distribution, and balanced across the task's relevant
-dimensions.
+Effective fine-tuning requires data that is sufficient in quantity and,
+above all, high in quality. As a rough guide, a few hundred to a few thousand
+examples can produce useful improvements on a narrow task, while tens of
+thousands are typical for broad or complex ones. Quality often matters more
+than quantity. LIMA, a 65-billion-parameter model fine-tuned on only 1{,}000
+carefully curated prompts and responses, produced responses that people rated
+as equivalent to or better than GPT-4's in 43\% of
+comparisons~\cite{zhou2023lima}. In the QLoRA experiments, a curated dataset
+of 9{,}000 examples outperformed a 450{,}000-example dataset on chatbot
+quality~\cite{dettmers2023qlora}. Data should be accurate, consistently
+formatted, representative of the inference distribution, and balanced across
+the task's relevant dimensions.
 
-When task-specific data is scarce, synthetic data generation --- using a
-larger or better model to produce training examples for a smaller one ---
-has become a productive strategy. Data augmentation through paraphrasing
-or back-translation can expand small datasets. Weak supervision using
-heuristics or existing models to generate noisy labels, followed by
+When task-specific data is scarce, synthetic data generation (using a
+larger or better model to produce training examples for a smaller one)
+has become a productive strategy, discussed next. Data augmentation through
+paraphrasing or back-translation can expand small datasets. Weak supervision
+using heuristics or existing models to generate noisy labels, followed by
 careful filtering, enables scaling at lower annotation cost.
+
+\subsection{Learning from a Stronger Model: Distillation}
+\label{sec:distillation}
+
+\emph{Knowledge distillation} trains a smaller \emph{student} model to
+imitate a larger \emph{teacher}. In its original form, the student is trained
+to match the teacher's full output distribution rather than only the correct
+answer, because the probabilities the teacher assigns to wrong answers carry
+information about how it generalizes~\cite{hinton2015distilling}. For language
+models, the most common form is simpler: the teacher generates responses to a
+large set of prompts, and the student is fine-tuned on those responses with
+the ordinary supervised objective of Equation~\ref{eq:finetune}.
+
+Distillation is now a standard way to build capable small models. Llama 3
+used its 405-billion-parameter flagship to improve the quality of its smaller
+models during post-training~\cite{grattafiori2024llama3}, and the reasoning
+behavior of DeepSeek-R1 was transferred to much smaller models in the same
+way~\cite{deepseek2025r1}. The student can approach the teacher on the tasks it
+is distilled for, at a fraction of the inference cost, but it rarely exceeds
+the teacher, and it inherits the teacher's mistakes along with its strengths.
+Before distilling from another provider's model, check that its terms of use
+permit it.
 
 \subsection{Hyperparameters and Compute}
 \label{sec:sft_hparams}
 
-Fine-tuning uses substantially smaller learning rates than pre-training
---- typically $10^{-5}$ to $10^{-4}$ versus $10^{-4}$ to $10^{-3}$ ---
-to avoid overwriting pre-trained knowledge too aggressively. Training
-runs for two to ten epochs depending on dataset size, with early stopping
-on a held-out validation set. Small weight decay (0.01--0.1) and a linear
-or cosine learning rate schedule are standard.
+Fine-tuning uses a smaller learning rate than pre-training the same model,
+to avoid overwriting pre-trained knowledge too aggressively. Llama 3 405B,
+for example, was pre-trained with a peak learning rate of
+$8 \times 10^{-5}$ and fine-tuned with a learning rate of
+$10^{-5}$~\cite{grattafiori2024llama3}. Fine-tuning usually makes only a few passes
+over the data, with early stopping on a held-out validation set, a small
+weight decay, and a linear or cosine learning rate schedule
+(Section~\ref{sec:lr_schedule}).
 
-Full fine-tuning of large models is computationally demanding. Models in
-the 7--13 billion parameter range can be fine-tuned on a small number of
-high-memory accelerators over hours to days. Models with tens to hundreds
-of billions of parameters require distributed training across many devices
-over days to weeks. Parameter-efficient methods, discussed in the next
-section, dramatically reduce these requirements.
+Full fine-tuning of large models is computationally demanding. With the Adam
+optimizer, model states take about 16 bytes per parameter
+(Section~\ref{sec:memory_requirements}), so even a 7-billion-parameter model
+needs over 100 GB before activations, more than a single accelerator in most
+cases; regular 16-bit fine-tuning of a 65-billion-parameter model needs more
+than 780 GB~\cite{dettmers2023qlora}. Models with tens to hundreds of billions
+of parameters require the distributed training techniques of
+Chapter~\ref{ch:pretraining}. Parameter-efficient methods, discussed in the
+next section, dramatically reduce these requirements.
 
 \section{Parameter-Efficient Fine-Tuning}
 \label{sec:peft}
@@ -467,53 +522,57 @@ Full fine-tuning updates all of a model's parameters, which is both
 computationally expensive and, as we discuss in
 Section~\ref{sec:forgetting}, risky from the perspective of catastrophic
 forgetting. Parameter-efficient fine-tuning (PEFT) methods address both
-problems by updating only a small subset of parameters --- or adding a
-small number of new trainable parameters --- while keeping the vast
+problems by updating only a small subset of parameters, or adding a
+small number of new trainable parameters, while keeping the vast
 majority of the pre-trained weights frozen.
 
 \subsection{The Unifying Principle}
 \label{sec:peft_principle}
 
-All PEFT methods share a common hypothesis: \emph{meaningful adaptation
-lives in a low-dimensional subspace of the full parameter space}. A
-pre-trained model has billions of degrees of freedom, but the change
-required to adapt it to a specific task is structurally much simpler ---
-it can be approximated by updates that have far fewer independent
-dimensions than the full weight matrices.
+All PEFT methods share a common hypothesis: \emph{useful adaptation can be
+found in a low-dimensional subspace of the full parameter space}. A
+pre-trained model has billions of degrees of freedom, but adapting it to a
+specific task does not require all of them.
 
-This hypothesis has strong empirical support. When researchers analyze
-the weight changes produced by full fine-tuning, they find that the update
-matrices are approximately low-rank: most of the update's ``information
-content'' lies in a small number of directions. The pre-trained model
-already occupies a good solution in a high-dimensional space; task
-adaptation is a small perturbation from that solution, not a wholesale
-reorganization.
+The best evidence comes from measuring a model's \emph{intrinsic dimension}:
+the smallest number of trainable parameters that still allows fine-tuning to
+work well. Aghajanyan et al.\ found it to be remarkably small. Training only
+200 parameters, projected into the full parameter space, brought a RoBERTa
+model to 90\% of full fine-tuning performance on one benchmark, and larger
+pre-trained models had even lower intrinsic dimension~\cite{aghajanyan2021intrinsic}.
+The pre-trained model already occupies a good region of parameter space, and
+much of task adaptation is a small, structured adjustment within it.
 
-Different PEFT methods operationalize this hypothesis differently. Adapter
-layers insert small bottleneck modules between transformer layers, forcing
+The hypothesis has limits. Full fine-tuning does \emph{not} itself produce
+low-rank changes: the weight updates it learns have a rank 10 to 100 times
+greater than typical LoRA configurations. In the same study, on the two
+target domains tested, programming and mathematics, LoRA at standard
+settings substantially underperformed full fine-tuning~\cite{biderman2024lora}.
+PEFT is therefore best understood as a constraint that often costs little,
+not as a lossless approximation of full fine-tuning.
+
+Different PEFT methods impose the constraint differently. Adapter layers
+insert small bottleneck modules between transformer layers, forcing
 adaptation information through a low-dimensional representation. Prefix
 tuning and prompt tuning learn a small set of continuous ``virtual tokens''
 prepended to the input, constraining adaptation to the space reachable by
 modifying those tokens. Sparse fine-tuning identifies and updates only the
 small fraction of weights most important for the task. The PEFT landscape
-continues to evolve rapidly, and new variants appear regularly. What they
-share is more important than what distinguishes them: the hypothesis that
-task-relevant change is low-dimensional, and the practical consequence
-that freezing most parameters preserves pre-trained knowledge while
-enabling meaningful specialization.
-
-LoRA~\cite{hu2021lora} is the most theoretically transparent and
-practically dominant instantiation of this principle, and we develop it
-in detail as the representative example.
+continues to evolve rapidly, and new variants appear regularly. LoRA~\cite{hu2021lora}
+is the most widely used, and we develop it in detail as the representative
+example.
 
 \subsection{LoRA: Low-Rank Adaptation}
 \label{sec:lora}
 
-LoRA's core insight is to represent the weight update as a product of two
-small matrices whose rank is far lower than the full weight matrix. For a
-weight matrix $\mathbf{W} \in \mathbb{R}^{d \times k}$, instead of
-learning an unconstrained update $\Delta\mathbf{W} \in \mathbb{R}^{d
-\times k}$, LoRA constrains the update to a low-rank form:
+LoRA's core idea is to represent the weight update as a product of two
+small matrices whose rank is far lower than the full weight matrix. Following
+the LoRA paper, we write a linear layer as $\mathbf{h} = \mathbf{W}\mathbf{x}$,
+with a pre-trained weight matrix $\mathbf{W}_{\text{pre}} \in \mathbb{R}^{d
+\times k}$ that maps an input $\mathbf{x} \in \mathbb{R}^k$ to an output
+$\mathbf{h} \in \mathbb{R}^d$. Instead of learning an unconstrained update
+$\Delta\mathbf{W} \in \mathbb{R}^{d \times k}$, LoRA constrains the update to a
+low-rank form:
 
 \begin{equation}
 \label{eq:lora}
@@ -521,38 +580,40 @@ learning an unconstrained update $\Delta\mathbf{W} \in \mathbb{R}^{d
     = \mathbf{W}_{\text{pre}} + \mathbf{B}\mathbf{A}
 \end{equation}
 
-where $\mathbf{B} \in \mathbb{R}^{d \times r}$ and $\mathbf{A} \in
-\mathbb{R}^{r \times k}$ are trainable matrices with rank $r \ll
+where $\mathbf{A} \in \mathbb{R}^{r \times k}$ and $\mathbf{B} \in
+\mathbb{R}^{d \times r}$ are trainable matrices with rank $r \ll
 \min(d, k)$, and $\mathbf{W}_{\text{pre}}$ is frozen throughout training.
-Figure~\ref{fig:lora_diagram} illustrates this decomposition.
+$\mathbf{A}$ projects the input down to $r$ dimensions and $\mathbf{B}$
+projects it back up. Figure~\ref{fig:lora_diagram} illustrates this
+decomposition.
 
 \begin{figure}[htbp]
     \centering
     \includegraphics[width=0.80\textwidth]{images/lora_diagram.png}
     \caption{LoRA weight decomposition. The pre-trained weight matrix
-    $\mathbf{W}_{\text{pre}}$ (frozen, $d \times k$) is augmented by the
-    product of two small trainable matrices $\mathbf{B}$ ($d \times r$)
-    and $\mathbf{A}$ ($r \times k$), where rank $r \ll \min(d, k)$.
-    The input passes through both paths simultaneously; the outputs are
-    summed. At inference, the adapter can be merged into the base weights
-    with no computational overhead.}
+    $\mathbf{W}_{\text{pre}}$ ($d \times k$) is frozen. A parallel path
+    projects the input down to rank $r$ with $\mathbf{A}$ ($r \times k$,
+    initialized randomly) and back up with $\mathbf{B}$ ($d \times r$,
+    initialized to zero), where $r \ll \min(d, k)$. The outputs of the two
+    paths are summed. After training, $\mathbf{B}\mathbf{A}$ can be merged
+    into the base weights, so inference has no extra cost.}
     \label{fig:lora_diagram}
 \end{figure}
 
-The forward pass for input $\mathbf{x}$ computes:
+The forward pass computes:
 
 \begin{equation}
 \label{eq:lora_forward}
-\mathbf{y} = \mathbf{x}\mathbf{W}_{\text{pre}} + \frac{\alpha}{r}
-    \mathbf{x}\mathbf{B}\mathbf{A}
+\mathbf{h} = \mathbf{W}_{\text{pre}}\mathbf{x} + \frac{\alpha}{r}
+    \mathbf{B}\mathbf{A}\mathbf{x}
 \end{equation}
 
-where $\alpha$ is a scaling constant typically set equal to $r$, making
-the effective scaling factor 1. The scaling normalization ensures that
-changing the rank $r$ does not require re-tuning other hyperparameters.
+where $\alpha$ is a scaling constant. Dividing by $r$ keeps the size of the
+update roughly the same when the rank is changed, so other hyperparameters
+need less re-tuning~\cite{hu2021lora}.
 
-\textbf{Initialization.} $\mathbf{A}$ is initialized with a random
-Gaussian and $\mathbf{B}$ is initialized to zero, ensuring that
+\textbf{Initialization.} $\mathbf{A}$ is initialized with random Gaussian
+values and $\mathbf{B}$ is initialized to zero, ensuring that
 $\Delta\mathbf{W} = \mathbf{B}\mathbf{A} = \mathbf{0}$ at the start
 of training. The model therefore begins fine-tuning at exactly the
 pre-trained weights and gradually learns the adaptation.
@@ -572,43 +633,47 @@ matrix of size $8192 \times 8192$ with $r = 64$:
 \text{Reduction:}\quad 64\times \text{ fewer trainable parameters}
 \end{equation}
 
-Applied across all attention and feedforward layers of a large model, LoRA
-typically reduces trainable parameters by two to three orders of magnitude
---- from tens of billions to tens of millions --- while maintaining
-performance close to full fine-tuning.
+With smaller ranks the reduction is far larger. For GPT-3 (175 billion
+parameters), LoRA reduced the number of trainable parameters by 10{,}000 times
+and the GPU memory needed for fine-tuning by 3 times, while matching or
+exceeding full fine-tuning on the tasks tested~\cite{hu2021lora}. As discussed
+above, that parity does not hold for every task: for large shifts such as
+learning a new programming domain, full fine-tuning can learn substantially
+more~\cite{biderman2024lora}.
 
 \textbf{Memory savings.} Because the frozen weights require no gradients
-and no optimizer states, the bulk of fine-tuning memory cost is eliminated.
-Only the small adapter matrices $\mathbf{B}$ and $\mathbf{A}$ have
-associated gradient and optimizer state storage. This enables fine-tuning
-models on far fewer accelerators than full fine-tuning would require.
+and no optimizer states, most of the optimizer and gradient memory of
+fine-tuning is eliminated. Only the small adapter matrices $\mathbf{B}$ and
+$\mathbf{A}$ have associated gradient and optimizer state storage. The frozen
+weights themselves and the activations still need memory, and the activations
+can then become the largest cost~\cite{dettmers2023qlora}.
 
 \textbf{Inference.} For deployment with a single adapter, the trained
 matrices can be merged into the base weights offline:
-$\mathbf{W}_{\text{merged}} = \mathbf{W}_{\text{pre}} + \mathbf{B}
-\mathbf{A}$. The merged model is then used for inference with no
-computational overhead compared to the original. For deployments serving
-many specialized models, the base model can be loaded once and adapter
-weights swapped per request, dramatically reducing memory and
-infrastructure cost relative to hosting multiple full fine-tuned models.
+$\mathbf{W}_{\text{merged}} = \mathbf{W}_{\text{pre}} + \frac{\alpha}{r}
+\mathbf{B}\mathbf{A}$. The merged model is then used for inference with no
+computational overhead compared to the original; unlike adapter layers, LoRA
+adds no inference latency~\cite{hu2021lora}. For deployments serving many
+specialized models, the base model can be loaded once and adapter weights
+swapped per request, dramatically reducing memory and infrastructure cost
+relative to hosting multiple full fine-tuned models.
 
-\textbf{Key hyperparameters.} The rank $r$ is the most important
-choice. Values of 4--8 suit simple tasks with limited data; 16--32
-work well for most tasks; 64+ approaches the capacity of full
-fine-tuning at much lower efficiency. A good default is to start at
-$r = 8$ or $r = 16$, increase if the model underfits, and decrease
-or add regularization if the validation loss diverges from the
-training loss. LoRA is most commonly applied to the query and value
-projection matrices in attention layers, though applying it to all
-linear layers --- attention and feedforward --- provides more capacity
-at the cost of more adapter parameters.
+\textbf{Key hyperparameters.} The original LoRA paper applied adapters only
+to the query and value projections in attention. Later work found that
+applying LoRA to \emph{all} linear layers, in both attention and the
+feedforward network, is needed to match full fine-tuning, and that once it
+is, the choice of rank matters much less~\cite{dettmers2023qlora}. Small
+ranks such as 8 or 16 are common starting points. For large shifts from the
+pre-training distribution, raising the rank helps, but even large ranks may
+not close the gap to full fine-tuning~\cite{biderman2024lora}.
 
-\textbf{Quantization.} Combining LoRA with quantization of the frozen
-base weights (storing them in 4-bit rather than 16-bit format) further
-reduces memory requirements, enabling fine-tuning of very large models
-on modest hardware. The adapter matrices $\mathbf{B}$ and $\mathbf{A}$
-are still trained in full precision, preserving update quality despite
-the compressed base weights.
+\textbf{Quantization.} QLoRA combines LoRA with quantization of the frozen
+base weights, storing them in a 4-bit format designed for normally
+distributed weights. The adapters are trained in 16-bit precision, and the
+gradients flow through the quantized weights into them. This reduces the
+memory needed to fine-tune a 65-billion-parameter model from more than
+780 GB to under 48 GB, a single GPU, while matching the performance of 16-bit
+fine-tuning~\cite{dettmers2023qlora}.
 
 \section{Catastrophic Forgetting}
 \label{sec:forgetting}
@@ -630,39 +695,44 @@ learning rate, enough epochs, or a small enough fine-tuning dataset,
 the accumulated movement is large enough to erase capabilities that
 were encoded in the pre-trained weights.
 
-This is not merely a practical nuisance --- it is the central tension
+This is not merely a practical nuisance; it is the central tension
 of the entire adaptation problem. Maximally effective adaptation would
 teach the model everything needed for the target task without disturbing
 anything else. This is impossible in general, because task-specific and
 general knowledge are encoded in the same weights. Every fine-tuning
 method is, at some level, a strategy for navigating this trade-off.
 
-\textbf{Why PEFT mitigates forgetting.} The low-rank constraint in LoRA
-and similar methods limits how much the effective weights can change.
-By freezing the pre-trained weights entirely and only training the
-adapter, the vast majority of pre-trained knowledge is structurally
-protected --- not because it is regularized toward its original value,
-but because it literally does not change. The adapter learns the
-task-specific perturbation; the base model retains general knowledge.
-This is why LoRA's parameter efficiency and its resistance to
-catastrophic forgetting are two sides of the same coin: both follow
-directly from the low-rank constraint.
+\textbf{Why PEFT mitigates forgetting.} With LoRA, the pre-trained weights
+themselves never change, but the model's effective weights
+$\mathbf{W}_{\text{pre}} + \frac{\alpha}{r}\mathbf{B}\mathbf{A}$ do, so the
+adapted model can still forget. Two things limit the damage. First, the
+low-rank constraint limits how far the effective weights can move. Biderman
+et al.\ found that LoRA ``learns less and forgets less'': it learned less of
+the new domain than full fine-tuning but preserved more of the base model's
+performance on other tasks, and it reduced forgetting more than common
+regularization techniques such as weight decay and
+dropout~\cite{biderman2024lora}. Second, the change is reversible: removing
+the adapter restores the original model exactly. LoRA's parameter efficiency
+and its resistance to forgetting therefore come from the same constraint, and
+so does its main limitation.
 
 \textbf{Mitigating forgetting in full fine-tuning.} When full
 fine-tuning is necessary, several strategies reduce forgetting. Using
-a small learning rate ($10^{-5}$ or less) limits the magnitude of each
-weight update. Early stopping on a validation set that includes
-general-capability tasks, not just the fine-tuning task, catches
-degradation before it becomes severe. Including a small fraction of
-diverse general-domain data in fine-tuning batches keeps general
-capabilities active. L2 regularization toward the pre-trained weights
---- sometimes called elastic weight consolidation --- explicitly
-penalizes large deviations from the initialization.
+a small learning rate limits the magnitude of each weight update. Early
+stopping on a validation set that includes general-capability tasks, not
+just the fine-tuning task, catches degradation before it becomes severe.
+Mixing a small fraction of diverse general-domain data into the fine-tuning
+batches keeps general capabilities active. Regularization can also keep the
+weights near their pre-trained values. The simplest version penalizes the
+distance from the pre-trained weights directly. Elastic weight consolidation
+(EWC) refines this by weighting the penalty for each parameter according to
+how important that parameter was for the earlier task, so it slows learning
+only on the weights that matter~\cite{kirkpatrick2017overcoming}.
 
 \textbf{The alignment case.} The most consequential instance of the
 forgetting problem arises in alignment training, where the goal is to
-modify model behavior --- making it safer, more honest, less likely to
-cause harm --- while preserving the general capabilities that make it
+modify model behavior (making it safer, more honest, less likely to
+cause harm) while preserving the general capabilities that make it
 useful. A model that has been successfully aligned but has lost its
 reasoning ability or world knowledge is not a success. The specialized
 fine-tuning methods used for alignment, including reinforcement learning
@@ -691,17 +761,18 @@ few-shot examples do not produce adequate outputs, fine-tuning is likely
 necessary.
 
 When task-specific data is available in the thousands to hundreds of
-thousands of examples, parameter-efficient fine-tuning is almost always
-the right choice. It provides substantially better performance than
-prompting on tasks that require specialized behavior, at dramatically
-lower compute cost than full fine-tuning, and with meaningful protection
-against catastrophic forgetting. Full fine-tuning is warranted when
-the task is radically different from the pre-training distribution in
-ways that low-rank updates cannot capture, or when compute is not a
-constraint and maximum performance on the specific task is paramount.
+thousands of examples, parameter-efficient fine-tuning is a strong default.
+It provides substantially better performance than prompting on tasks that
+require specialized behavior, at dramatically lower compute cost than full
+fine-tuning, and with better retention of the model's general capabilities.
+Full fine-tuning is warranted when the task is far from the pre-training
+distribution (where low-rank updates learn noticeably less), or when compute
+is not a constraint and maximum performance on the specific task is
+paramount. When a smaller model must match a larger one on a specific task,
+distillation (Section~\ref{sec:distillation}) is often the most direct route.
 
-When information changes frequently --- prices, news, product details,
-user-specific context --- RAG provides capabilities that fine-tuning
+When information changes frequently (prices, news, product details,
+user-specific context), RAG provides capabilities that fine-tuning
 cannot: access to data that did not exist at training time. Fine-tuning
 encodes knowledge into weights, which cannot be updated at query time;
 RAG retrieves knowledge from a database that can be updated continuously.
@@ -721,8 +792,8 @@ Figure~\ref{fig:adaptation_decision} summarizes this decision logic.
     require no training and are the natural starting point. Fine-tuning
     becomes worthwhile when data is available and the task requires
     behavior the model does not produce through prompting. PEFT is
-    preferred over full fine-tuning unless the task is radically
-    outside the pre-training distribution.}
+    preferred over full fine-tuning unless the task is far outside the
+    pre-training distribution.}
     \label{fig:adaptation_decision}
 \end{figure}
 
@@ -734,12 +805,11 @@ model fine-tuned on domain-specific data with LoRA inherits domain
 language and task format; RAG then injects current factual information
 that was not available at fine-tuning time. Instruction tuning provides
 general instruction-following capability; a task-specific LoRA adapter
-adds specialization without compromising the general capability. Chain-
-of-thought prompting elicits step-by-step reasoning from a fine-tuned
-model that would otherwise produce terse outputs. None of these approaches
-are mutually exclusive, and the best configuration for a given application
-is almost always discovered through systematic experimentation rather
-than derived from first principles.
+adds specialization on top of it. Chain-of-thought prompting elicits
+step-by-step reasoning from a fine-tuned model that would otherwise produce
+terse outputs. None of these approaches are mutually exclusive, and the best
+configuration for a given application is almost always discovered through
+systematic experimentation rather than derived from first principles.
 
 \subsection{Evaluation and Iteration}
 \label{sec:adaptation_eval}
@@ -747,9 +817,9 @@ than derived from first principles.
 Adaptation is an iterative process. An initial approach should be
 evaluated on a held-out test set that reflects the actual inference
 distribution, including edge cases and adversarial inputs, not just
-representative examples. Task-specific metrics (accuracy, F1, domain-
-specific scores) capture whether the model performs the task correctly.
-General-capability metrics catch catastrophic forgetting. Human
+representative examples. Task-specific metrics (accuracy, F1,
+domain-specific scores) capture whether the model performs the task
+correctly. General-capability metrics catch catastrophic forgetting. Human
 evaluation on sample outputs catches failures that automatic metrics
 miss.
 
@@ -763,7 +833,7 @@ be evaluated before deployment.
 
 In production, treat prompts as code: version them, test changes
 before deployment, and monitor for performance drift over time. Monitor
-retrieval quality in RAG systems separately from generation quality ---
+retrieval quality in RAG systems separately from generation quality:
 a retrieval failure that returns irrelevant documents will appear as a
 generation failure but requires a different fix. Track fine-tuned model
 performance over time and plan for periodic retraining as the task
@@ -775,16 +845,17 @@ distribution or knowledge base evolves.
 The central insight of this chapter is that adapting pre-trained models
 is always a negotiation between specialization and generality. Prompt
 engineering and RAG avoid this negotiation entirely by leaving the model
-unchanged --- they gain safety from forgetting at the cost of being unable
+unchanged: they gain safety from forgetting at the cost of being unable
 to teach genuinely new behaviors. Fine-tuning enters the negotiation
 directly, accepting some risk of forgetting in exchange for the ability
-to encode task-specific knowledge into the model's weights. Parameter-
-efficient methods like LoRA reframe the negotiation: by constraining
-weight changes to a low-dimensional subspace, they simultaneously reduce
-compute cost and structurally protect most pre-trained knowledge, making
-the trade-off far more favorable than full fine-tuning in most settings.
+to encode task-specific knowledge into the model's weights. Distillation
+uses the same machinery to transfer a stronger model's abilities into a
+smaller one. Parameter-efficient methods like LoRA reframe the negotiation:
+by constraining weight changes to a low-dimensional subspace, they reduce
+compute cost and forget less, at the price of learning less when the task is
+far from what the model already knows.
 
-The decision among these approaches is not primarily technical --- the
+The decision among these approaches is not primarily technical, because the
 techniques themselves are well understood. It is primarily empirical:
 which approach, or combination of approaches, produces adequate
 performance on the target task given the available data, compute, and
