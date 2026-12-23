@@ -640,22 +640,105 @@ other forms of parallelism. GShard used this approach to train a
 mixture-of-experts translation model with more than 600 billion
 parameters~\cite{lepikhin2021gshard}.
 
-The router decides, token by token, which experts each token needs, and those
-experts usually live on other devices. Every MoE layer therefore needs two
-All-to-All operations (Section~\ref{sec:all_to_all}) in the forward pass:
-\begin{enumerate}
-\item \textbf{Dispatch}: each device sends each of its tokens to the devices
-    that hold the token's selected experts.
-\item \textbf{Combine}: after the experts run, each device sends the results
-    back to the device the token came from, where they are added together
-    using the router's weights.
-\end{enumerate}
-The backward pass mirrors these two exchanges.
+\textbf{A worked example.} Consider an MoE layer with $E = 8$ experts and
+top-2 routing on 4 devices. Each expert is a feedforward block with
+$\mathbf{W}^1 \in \mathbb{R}^{h \times d_{ff}}$ and
+$\mathbf{W}^2 \in \mathbb{R}^{d_{ff} \times h}$. There are two ways to spread
+the experts over the devices (Figure~\ref{fig:expert_parallelism}a).
 
-This communication is heavy, and it depends on the routing. If many tokens pick
-the experts on one device, that device becomes a bottleneck, which is one
-reason load balancing matters so much for MoE models. DeepSeek-V3 illustrates
-the scale of the problem and the engineering response. It trains with 64-way
+\emph{Option 1: tensor parallelism inside every expert.} Each expert is split
+exactly as a dense MLP is in Section~\ref{sec:tensor_parallelism}:
+$\mathbf{W}^1$ by columns and $\mathbf{W}^2$ by rows. Every device holds all 8
+experts, each $d_{ff}/4$ wide. Every device runs the router and processes
+every routed token, but only for its quarter of the intermediate dimension,
+and one All-Reduce after $\mathbf{W}^2$ sums the partial outputs. The
+communication is the same as for a dense layer, which makes this option
+simple. Its weakness is efficiency. Each expert receives only the tokens
+routed to it, a fraction of the batch, and splitting it four ways shrinks its
+matrix multiplications further, to (tokens routed to the expert)
+$\times\, h \times d_{ff}/4$. The device spends its time on many small matrix
+multiplications that use the hardware poorly.
+
+\emph{Option 2: expert parallelism.} The experts are not split. Device 0 holds
+experts 1 and 2, device 1 holds experts 3 and 4, and so on. Each device stores
+the same quarter of the expert weights as in Option 1, but runs 2 full-width
+experts instead of 8 narrow ones. How the tokens reach their experts depends
+on whether the devices hold the same tokens or different ones.
+
+If the devices hold the same tokens, as they do after an attention layer that
+uses tensor parallelism, no tokens need to move. Each device runs the router,
+computes only the (token, expert) pairs whose expert it holds, contributes
+zero for the others, and an All-Reduce sums the contributions. The
+communication is the same as in Option 1, but the matrix multiplications are
+full width.
+
+If each device holds different tokens, as it does under data parallelism, the
+tokens must travel to their experts. Figure~\ref{fig:expert_parallelism}b
+follows 16 tokens per device through the layer:
+\begin{enumerate}
+\item \textbf{Route.} Each device runs the router on its own 16 tokens. With
+    top-2 routing this gives 32 (token, expert) pairs, each with a gate weight.
+\item \textbf{Dispatch.} Each device groups its pairs by the device that holds
+    the expert, and one All-to-All (Section~\ref{sec:all_to_all}) sends each
+    token's hidden vector, $h$ values, to that device. With balanced routing,
+    about 8 of the 32 pairs stay local, about 24 are sent, and about 24 arrive.
+\item \textbf{Compute.} Each device now holds about 32 token rows for its 2
+    experts, about 16 per expert, gathered from all 4 devices. A device that
+    kept all 8 experts and used only its own tokens would give each expert
+    about 4 rows. Pooling the tokens of all devices makes each expert's batch
+    4 times larger, and this is the main efficiency gain of expert parallelism.
+\item \textbf{Combine.} A second All-to-All, the reverse of the first, returns
+    each result to the device its token came from.
+\item \textbf{Weighted sum.} Each device scales the two outputs of each token
+    by their gate weights, adds them, and puts the tokens back in their
+    original order, as in Algorithm~\ref{alg:moe}.
+\end{enumerate}
+The backward pass mirrors the two All-to-All exchanges.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/expert_parallelism.png}
+    \caption{Expert parallelism for 8 experts, top-2 routing, and 4 GPUs.
+    (a) Tensor parallelism inside every expert gives each GPU a narrow slice
+    of all 8 experts; expert parallelism gives each GPU 2 whole experts. Both
+    store a quarter of the expert weights per GPU. (b) When each GPU holds
+    different tokens, each GPU routes its own 16 tokens into 32 (token, expert)
+    pairs, sends each pair to the GPU that owns the expert (All-to-All
+    dispatch), runs its 2 experts on rows gathered from all 4 GPUs, and
+    returns each result to its token's GPU (All-to-All combine), where the two
+    results of each token are weighted and summed. Colors show which GPU a
+    token came from; hatched chunks stay on their own GPU.}
+    \label{fig:expert_parallelism}
+\end{figure}
+
+\textbf{Why expert parallelism scales.} Each token's hidden vector travels
+about $K$ times in each direction, once for each selected expert, however many
+experts the model has. Communication per token therefore grows with $K$, not
+with $E$, and a model can spread hundreds of experts over many servers.
+Tensor parallelism inside each expert would instead split every expert more
+finely as devices are added, until its matrix multiplications are too small to
+run efficiently.
+
+\textbf{What it costs.} Expert parallelism brings three problems.
+\begin{itemize}
+\item \textbf{Load imbalance.} The devices wait for each other at every
+    All-to-All, so the device holding the most popular experts sets the pace.
+    Load balancing during training and expert capacity limits that drop
+    overflow tokens (Section~\ref{sec:moe}) address this, as do extra copies
+    of the busiest experts at serving time (Section~\ref{sec:moe_inference}).
+\item \textbf{All-to-All latency.} An All-to-All consists of many separate
+    transfers between every pair of devices, rather than the large, regular
+    transfers of an All-Reduce. It runs well over the fast links inside a
+    server and is much harder across servers, so large systems overlap it with
+    computation.
+\item \textbf{Changing shapes.} The number of rows each expert receives
+    changes at every step, so implementations use matrix multiplication
+    kernels that accept a different number of rows for each expert, instead
+    of padding every expert to the same size (Section~\ref{sec:moe}).
+\end{itemize}
+
+In practice, the experts and the rest of the model are split in different
+ways over the same devices. DeepSeek-V3, for example, trains with 64-way
 expert parallelism spread over 8 servers, 16-way pipeline parallelism, and
 ZeRO-1 data parallelism, without tensor parallelism. Its communication time
 is roughly equal to its computation time, so it limits each token to experts
