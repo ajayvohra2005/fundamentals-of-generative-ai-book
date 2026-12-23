@@ -559,7 +559,7 @@ cost against performance.
 Patch-based transformers are not limited to understanding images. The same
 design can also generate them: the Diffusion Transformer replaces the
 convolutional network used in earlier diffusion models with a transformer that
-operates on image patches~\cite{peebles2023scalable}. Chapter~\ref{ch:flow-models}
+operates on image patches~\cite{peebles2023scalable}. Section~\ref{sec:dit}
 returns to this architecture once flow models have been introduced.
 
 \section{Transformer Decoder Architecture}
@@ -715,6 +715,7 @@ The encoder-decoder architecture (Figure \ref{fig:enc_dec_arch}) combines both c
 \end{figure}
 
 \subsection{Cross-Attention}
+\label{sec:cross-attention}
 
 In cross-attention (Figure \ref{fig:cross_attention}), the queries come from the decoder, while keys and values come from the encoder.
 
