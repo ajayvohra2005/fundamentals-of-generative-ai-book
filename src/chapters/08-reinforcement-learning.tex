@@ -8,7 +8,7 @@
 \label{sec:rl_different}
 
 Imagine learning to ride a bicycle. No instructor tells you to turn the
-handlebars exactly 3.2 degrees left at a particular moment --- instead,
+handlebars exactly 3.2 degrees left at a particular moment. Instead,
 you try something, observe what happens, and adjust your strategy
 accordingly. This trial-and-error process, where your actions shape your
 experience and your experience shapes your actions, is the essence of
@@ -28,8 +28,8 @@ The second difference is delayed consequences. In supervised learning,
 feedback is immediate and explicit: the loss tells you precisely how wrong
 each prediction was. In RL, the consequences of an action may only become
 apparent many steps later. A chess move may only reveal its quality when
-the game ends. This \emph{credit assignment problem} --- determining which
-past actions caused eventual success or failure --- is one of the central
+the game ends. This \emph{credit assignment problem}, determining which
+past actions caused eventual success or failure, is one of the central
 difficulties of RL.
 
 The third difference follows from the first two: the agent must balance
@@ -52,10 +52,10 @@ where each component plays a distinct role.
 
 The \textbf{state space} $\mathcal{S}$ is the set of all configurations
 the environment can be in. A state $s \in \mathcal{S}$ is a complete
-description of the world at a given moment --- complete in the sense that
+description of the world at a given moment, complete in the sense that
 knowing $s$ is sufficient to predict everything relevant about the future.
 State spaces may be discrete (the positions of pieces on a chessboard,
-with roughly $10^{43}$ possible states) or continuous (the joint angles
+a finite but astronomically large set) or continuous (the joint angles
 of a robot arm, living in $\mathbb{R}^n$).
 
 The \textbf{action space} $\mathcal{A}$ is the set of decisions available
@@ -116,9 +116,9 @@ p(s_{t+1} \mid s_t, a_t, s_{t-1}, a_{t-1}, \ldots, s_0, a_0)
 
 This means the current state $s_t$ is a sufficient statistic for the
 future: knowing how we arrived at $s_t$ provides no additional predictive
-value. Consider Monopoly: if you know the current board configuration ---
-who owns what property, how much cash each player holds, where each token
-sits --- the sequence of rolls and trades that produced that configuration
+value. Consider Monopoly: if you know the current board configuration
+(who owns what property, how much cash each player holds, where each token
+sits), the sequence of rolls and trades that produced that configuration
 is irrelevant for predicting what happens next. The Markov property makes
 RL tractable by allowing us to reason about policies that depend only on
 the current state rather than the full history.\footnote{Many practical
@@ -144,8 +144,8 @@ alternating policy and transition terms:
 
 \begin{equation}
 \label{eq:traj_prob}
-p_\theta(\tau) = p(s_0) \prod_{t=0}^{T} \pi_\theta(a_t \mid s_t)\,
-p(s_{t+1} \mid s_t, a_t)
+p_\theta(\tau) = p(s_0) \prod_{t=0}^{T} \pi_\theta(a_t \mid s_t)
+\prod_{t=0}^{T-1} p(s_{t+1} \mid s_t, a_t)
 \end{equation}
 
 The product alternates between what the agent controls
@@ -182,11 +182,13 @@ J(\theta) \approx \frac{1}{N} \sum_{i=1}^{N} \sum_{t=0}^{T}
     \gamma^t\, r(s_{i,t}, a_{i,t})
 \end{equation}
 
-For infinite-horizon tasks without a natural endpoint, we seek a
-\textbf{stationary distribution} $\mu(s, a)$ --- the long-run fraction of
-time the agent spends in each state-action pair under $\pi_\theta$. The
-objective becomes the expected reward under this stationary distribution:
-$\theta^* = \arg\max_\theta \mathbb{E}_{(s,a) \sim \mu}[r(s,a)]$.
+For infinite-horizon tasks without a natural endpoint, one option is to
+let $T \to \infty$ and rely on $\gamma < 1$ to keep the sum finite.
+Another is the undiscounted average-reward objective: the policy induces a
+\textbf{stationary distribution} $\mu_\theta(s, a)$, the long-run fraction
+of time the agent spends in each state-action pair, and the objective is
+the expected reward under it:
+$\theta^* = \arg\max_\theta \mathbb{E}_{(s,a) \sim \mu_\theta}[r(s,a)]$.
 
 \subsection{The Structure of an RL Algorithm}
 \label{sec:rl_algo_structure}
@@ -207,19 +209,19 @@ interaction that drives this cycle.
 \end{figure}
 
 
-\textbf{Step 1 --- Generate samples.} Run the current policy $\pi_\theta$
+\textbf{Step 1: Generate samples.} Run the current policy $\pi_\theta$
 in the environment to collect trajectory data, recording $(s_t, a_t, r_t,
-s_{t+1})$ tuples. This is the only way to learn about the environment ---
+s_{t+1})$ tuples. This is the only way to learn about the environment:
 through direct experience.
 
-\textbf{Step 2 --- Estimate return.} Use the collected samples to assess
+\textbf{Step 2: Estimate return.} Use the collected samples to assess
 policy performance. The details vary widely: model-based methods fit a
 dynamics model $\hat{p}(s_{t+1} \mid s_t, a_t)$; value-based methods
 estimate a value function $V^\pi(s)$ or $Q^\pi(s, a)$; policy gradient
 methods estimate $\nabla_\theta J(\theta)$ directly from samples; the
 simplest approach is Monte Carlo, summing rewards along each trajectory.
 
-\textbf{Step 3 --- Improve the policy.} Update $\theta$ based on the
+\textbf{Step 3: Improve the policy.} Update $\theta$ based on the
 estimates from Step 2, typically via gradient ascent:
 
 \begin{equation}
@@ -232,8 +234,8 @@ with the new policy $\pi_{\theta_\text{new}}$.
 
 A crucial consequence of this cycle is that the data distribution
 $p_\theta(\tau)$ changes after every policy update. This non-stationarity
---- the fact that the training distribution is not fixed but depends on the
-current policy --- distinguishes RL from supervised learning and is a
+(the training distribution is not fixed but depends on the current policy)
+distinguishes RL from supervised learning and is a
 central source of its instability.
 
 \section{Policy Gradients}
@@ -297,7 +299,7 @@ of Equation~\ref{eq:traj_prob}:
 \label{eq:log_traj}
 \log p_\theta(\tau) = \log p(s_0)
     + \sum_{t=0}^{T} \log \pi_\theta(a_t \mid s_t)
-    + \sum_{t=0}^{T} \log p(s_{t+1} \mid s_t, a_t)
+    + \sum_{t=0}^{T-1} \log p(s_{t+1} \mid s_t, a_t)
 \end{equation}
 
 Applying $\nabla_\theta$, the first and last terms vanish because the
@@ -337,8 +339,14 @@ The Monte Carlo estimate from $N$ sampled trajectories is:
 The interpretation is direct: $\nabla_\theta \log \pi_\theta(a_t \mid s_t)$
 points in the direction that increases the probability of action $a_t$,
 and $G(\tau)$ scales that direction by how good the trajectory was.
-Good trajectories push parameters toward the actions that produced them;
-bad trajectories push parameters away.
+Trajectories with large returns push parameters strongly toward the
+actions that produced them. Only a trajectory with a \emph{negative} return
+pushes parameters away from its actions. In many tasks returns are never
+negative: with a reward of 1 for a correct answer and 0 otherwise, a failed
+trajectory contributes nothing, and the estimator learns only by raising
+the probability of successful actions. Section~\ref{sec:advantage} fixes
+this by subtracting a baseline, so that worse-than-average trajectories
+receive a negative weight.
 
 \subsection{REINFORCE}
 \label{sec:reinforce}
@@ -361,6 +369,13 @@ gradient estimate without introducing bias, because rewards prior to time
 $t$ are independent of the action $a_t$ and therefore their expectation
 contributes zero to the gradient.
 
+Strictly, the gradient of the discounted objective in
+Equation~\ref{eq:rl_objective} has an extra factor $\gamma^t$ in each term,
+because a reward at step $t'$ is discounted by $\gamma^{t'}$ from the start
+of the trajectory, not by $\gamma^{t'-t}$ from step $t$. Implementations
+usually drop this factor. With $\gamma = 1$, the setting used for language
+models in Chapter~\ref{ch:rlhf}, the two forms are identical.
+
 The REINFORCE algorithm is then: initialize $\theta$; repeatedly sample
 $N$ trajectories under $\pi_\theta$; compute reward-to-go $G_{i,t}$ for
 each step; estimate the gradient via Equation~\ref{eq:reinforce_gradient};
@@ -372,7 +387,7 @@ formulas directly. To use them for REINFORCE, we construct a
 \emph{pseudo-loss} $\tilde{L}(\theta)$ whose gradient with respect to
 $\theta$ equals the negative policy gradient.
 
-Recall the cross-entropy (Section!\ref{sec:cross-entropy}) loss in multi-class classification with classes
+Recall the cross-entropy (Section~\ref{sec:cross-entropy}) loss in multi-class classification with classes
 $\{1, \ldots, K\}$:
 \begin{equation}
 \label{eq:cross_entropy}
@@ -430,14 +445,32 @@ which is exactly gradient \emph{ascent} on $J(\theta)$. Minimizing
 the pseudo-loss with a standard optimizer therefore maximizes expected
 return, with no modification to the optimizer required.
 
-One implementation detail is critical: the returns $G_{i,t}$ must be
-treated as constants during differentiation. They are computed from
-environment rewards, which do not depend on $\theta$, so no gradient
-should flow through them. Automatic differentiation frameworks track
-computation graphs to compute gradients automatically, and if $G_{i,t}$
-were left attached to the graph, the framework would incorrectly attempt
-to differentiate through it. The returns must therefore be detached from
-the computation graph before constructing $\tilde{L}$.
+The weights $G_{i,t}$ must be treated as constants during
+differentiation. Returns computed only from environment rewards do not
+depend on $\theta$, so this holds automatically. It no longer holds once
+the weights come from a learned network, such as the critic introduced in
+Section~\ref{sec:actor-critic-architecture} or the reward model of
+Chapter~\ref{ch:rlhf}. The weights must then be detached from the
+computation graph; otherwise the optimizer would also adjust the network
+that produced them, simply to make $\tilde{L}$ smaller.
+
+\textbf{What the computation looks like.} For a discrete action space,
+stack all sampled steps from the $N$ trajectories into one batch of size
+$B$. The policy network maps the states, a tensor of shape
+$(B, d_s)$, to logits of shape $(B, |\mathcal{A}|)$. A log-softmax over
+the last dimension gives log-probabilities of the same shape. Indexing
+each row with its sampled action $a_{i,t}$ (a \emph{gather}) leaves a
+vector of shape $(B,)$ holding $\log \pi_\theta(a_{i,t} \mid s_{i,t})$.
+Multiplying elementwise by the detached weights, also of shape $(B,)$,
+summing, dividing by $N$, and negating gives the scalar $\tilde{L}$.
+Backpropagation then runs only through the gathered log-probabilities
+into $\theta$. At the logits of one step, the gradient of
+$-G_{i,t} \log \pi_\theta(a_{i,t} \mid s_{i,t})$ is
+$G_{i,t}\,(\pi_\theta(\cdot \mid s_{i,t}) - e_{a_{i,t}})$, where
+$e_{a_{i,t}}$ is the one-hot vector of the sampled action: the
+cross-entropy gradient, scaled by the weight. A positive weight raises the
+logit of the sampled action and lowers the others in proportion to their
+probabilities.
 
 \section{Actor-Critic Algorithms}
 \label{sec:actor_critic}
@@ -446,7 +479,7 @@ the computation graph before constructing $\tilde{L}$.
 \label{sec:variance_problem}
 
 The REINFORCE gradient estimate in Equation~\ref{eq:reinforce_gradient}
-is unbiased --- its expectation equals the true gradient --- but it
+is unbiased (its expectation equals the true gradient), but it
 suffers from high variance. The return $G_t$ is a sum of many random
 variables:
 
@@ -464,15 +497,17 @@ $\sigma_r^2$ and are independent across steps, the variance of $G_t$ is:
     = \sigma_r^2 \cdot \frac{1 - \gamma^{2(T-t+1)}}{1-\gamma^2}
 \end{equation}
 
-For $\gamma$ close to 1 and long horizons, this variance grows
-approximately linearly with the remaining horizon length. In practice,
+For $\gamma$ close to 1, this variance grows approximately linearly with
+the remaining horizon while that horizon is short compared with
+$1/(1-\gamma)$, and levels off at $\sigma_r^2/(1-\gamma^2)$ beyond it. With
+$\gamma = 1$ it grows linearly without limit. In practice,
 this means two trajectories beginning from the same state with the same
 action can have wildly different returns simply due to randomness in later
 states, and the gradient estimator incorrectly attributes this difference
 to the quality of the initial action.
 
 The solution is to replace the noisy Monte Carlo return with a learned
-estimate of its expectation --- a \emph{value function} trained on many
+estimate of its expectation: a \emph{value function} trained on many
 trajectories.
 
 \subsection{Value Functions}
@@ -528,7 +563,7 @@ V^\pi(s) = \mathbb{E}_{a \sim \pi(\cdot \mid s)}[Q^\pi(s, a)]
 \subsection{The Advantage Function}
 \label{sec:advantage}
 
-The policy gradient in Equation~\ref{eq:policy_gradient} weights
+The REINFORCE gradient in Equation~\ref{eq:reinforce_gradient} weights
 $\nabla_\theta \log \pi_\theta(a_t \mid s_t)$ by the return $G_t$, which
 reflects both how good the action $a_t$ was and how good the state $s_t$
 was regardless of the action. We want to reinforce actions based only on
@@ -573,10 +608,10 @@ average, negative for actions worse than average, and zero on average.
 This centring is why the advantage reduces variance relative to using $G_t$
 directly.
 
-\textbf{Baseline subtraction.} The advantage can be derived formally as
-the result of subtracting a \emph{baseline} $b(s_t)$ from the return in
-the policy gradient. Any function of the state alone is a valid baseline:
-subtracting it does not bias the gradient estimate. To see why, note that:
+\textbf{Baseline subtraction.} The advantage enters the policy gradient
+through a \emph{baseline} $b(s_t)$ subtracted from the return. Any
+function of the state alone is a valid baseline: subtracting it does not
+bias the gradient estimate. To see why, note that:
 
 \begin{align}
 \mathbb{E}_{a \sim \pi}\!\left[\nabla_\theta \log \pi_\theta(a \mid s)\,
@@ -589,13 +624,13 @@ subtracting it does not bias the gradient estimate. To see why, note that:
 \label{eq:baseline_proof}
 \end{align}
 
-The advantage can be derived formally by introducing a \emph{baseline} $b(s_t)$ into the policy gradient expression. Starting from the standard reward-to-go formulation:
+Start from the reward-to-go form of the policy gradient:
 \begin{equation}
 \label{eq:pg_starting_point}
 \nabla_\theta J(\theta) = \mathbb{E}_{\tau \sim p_\theta(\tau)} \left[ \sum_{t=0}^{T} \nabla_\theta \log \pi_\theta(a_t \mid s_t) G_t \right]
 \end{equation}
 
-Since we have proven in Equation~\ref{eq:baseline_proof} that the expectation of the gradient multiplied by a state-dependent baseline is zero, we can subtract $b(s_t)$ from the return $G_t$ without changing the overall expectation:
+Because Equation~\ref{eq:baseline_proof} shows that the score multiplied by a state-dependent baseline has zero expectation, we can subtract $b(s_t)$ from $G_t$ without changing the expected gradient:
 \begin{equation}
 \label{eq:pg_with_baseline}
 \nabla_\theta J(\theta) = \mathbb{E}_{\tau \sim p_\theta(\tau)} \left[ \sum_{t=0}^{T} \nabla_\theta \log \pi_\theta(a_t \mid s_t) (G_t - b(s_t)) \right]
@@ -612,11 +647,7 @@ Substituting this into Equation~\ref{eq:pg_with_baseline} yields the \textbf{adv
 \nabla_\theta J(\theta) = \mathbb{E}_{\tau \sim p_\theta(\tau)} \left[ \sum_{t=0}^{T} \nabla_\theta \log \pi_\theta(a_t \mid s_t) A^\pi(s_t, a_t) \right]
 \end{equation}
 
-This substitution centers the reinforcement signal. While $G_t$ is always positive in many environments, $A^\pi(s_t, a_t)$ is positive only for actions that performed better than the state's average, and negative for those that performed worse, significantly reducing gradient variance.
-
-
-This is the policy gradient theorem: the gradient of the expected return
-equals the expected advantage-weighted log-probability gradient.
+This substitution centers the reinforcement signal. Where $G_t$ is never negative, as with the 0/1 reward of Section~\ref{sec:log_derivative}, every sampled action is reinforced. $A^\pi(s_t, a_t)$ is positive only for actions that did better than the state's average and negative for those that did worse, which also reduces the variance of the gradient estimate substantially.
 
 \subsection{The Actor-Critic Architecture}
 \label{sec:actor-critic-architecture}
@@ -628,12 +659,14 @@ shows the architecture and data flows.
 
 \begin{figure}[htbp]
     \centering
-    \includegraphics[width=0.82\textwidth]{images/actor_critic_arch.png}
+    \includegraphics[width=0.95\textwidth]{images/actor_critic_arch.png}
     \caption{The actor-critic architecture. The actor $\pi_\theta$ receives
     state $s_t$ and produces an action distribution from which $a_t$ is
     sampled. The critic $V_\phi$ receives $s_t$ and $s_{t+1}$ and produces
-    value estimates used to compute the advantage $\hat{A}_t$. The
-    advantage signal updates the actor; the TD error updates the critic.
+    value estimates that, with the reward $r_t$, give the TD errors
+    $\delta_t$ and the advantage $\hat{A}_t$. The detached advantage
+    weights the actor's update; the detached target
+    $y_t = \hat{A}_t + V_\phi(s_t)$ is the critic's regression target.
     Both networks are trained simultaneously on trajectories generated by
     the current actor.}
     \label{fig:actor_critic_arch}
@@ -657,12 +690,13 @@ TD: $y_t = r_t + \gamma V_\phi(s_{t+1})$ &
 \end{tabular}
 \end{center}
 
-The Monte Carlo target is unbiased but inherits the high variance of $G_t$.
-The temporal difference (TD) target has low variance --- it depends on
-only a single reward and one critic evaluation --- but is biased because
-$V_\phi(s_{t+1}) \neq V^\pi(s_{t+1})$ whenever the critic is imperfect.
-The bias shrinks as training progresses and $V_\phi$ improves. The critic
-loss is:
+Here $\epsilon_V = V_\phi(s_{t+1}) - V^\pi(s_{t+1})$ is the critic's error
+at the next state. The Monte Carlo target is unbiased but inherits the high
+variance of $G_t$. The temporal difference (TD) target has low variance,
+because it depends on only one reward, one transition, and one critic
+evaluation, but it is biased because $V_\phi(s_{t+1}) \neq V^\pi(s_{t+1})$
+whenever the critic is imperfect. The bias shrinks as training progresses
+and $V_\phi$ improves. The critic loss is:
 
 \begin{equation}
 \label{eq:critic_loss}
@@ -671,7 +705,12 @@ loss is:
 \end{equation}
 
 where $\rho^\pi$ is the state visitation distribution under the current
-policy.
+policy. The target $y_t$ is treated as a constant: for the TD target, the
+gradient flows through $V_\phi(s_t)$ only, not through the
+$V_\phi(s_{t+1})$ inside $y_t$. Differentiating through the target as well
+would let the critic reduce the loss by moving its prediction for
+$s_{t+1}$ toward its prediction for $s_t$, instead of moving $V_\phi(s_t)$
+toward the observed reward plus the value of the next state.
 
 The \textbf{actor} $\pi_\theta$ is updated using the advantage-weighted
 policy gradient, Equation~\ref{eq:advantage_pg}, with the true advantage
@@ -683,9 +722,12 @@ critic. The 1-step TD advantage estimate is:
 \hat{A}_t = r_t + \gamma V_\phi(s_{t+1}) - V_\phi(s_t)
 \end{equation}
 
-This follows directly from the Bellman equation: $Q^\pi(s, a) = r +
-\gamma V^\pi(s')$, so $A^\pi(s, a) = Q^\pi(s,a) - V^\pi(s) = r + \gamma
-V^\pi(s') - V^\pi(s)$, approximated by substituting $V_\phi$ for $V^\pi$.
+This follows directly from the Bellman equation:
+$Q^\pi(s, a) = r(s, a) + \gamma\, \mathbb{E}_{s' \sim p(\cdot \mid s, a)}
+[V^\pi(s')]$, so $A^\pi(s, a) = Q^\pi(s,a) - V^\pi(s)$ is the expectation
+of $r + \gamma V^\pi(s') - V^\pi(s)$ over the next state. With
+$V_\phi = V^\pi$, the single-sample $\hat{A}_t$ is therefore an unbiased
+estimate of the advantage; with an imperfect critic it is biased.
 
 \subsection{Generalized Advantage Estimation}
 \label{sec:gae}
@@ -694,8 +736,8 @@ The 1-step TD advantage in Equation~\ref{eq:td_advantage} is low-variance
 but relies heavily on the accuracy of $V_\phi$. A Monte Carlo advantage
 estimate $\hat{A}_t = G_t - V_\phi(s_t)$ is unbiased but high-variance.
 Generalized Advantage Estimation (GAE)~\cite{schulman2016high} interpolates
-between these extremes using an exponentially weighted sum of $n$-step TD
-errors.
+between these extremes using an exponentially weighted sum of 1-step TD
+errors at successive future steps.
 
 Define the 1-step TD error $\delta_t = r_t + \gamma V_\phi(s_{t+1}) -
 V_\phi(s_t)$. The GAE estimate is:
@@ -707,8 +749,8 @@ V_\phi(s_t)$. The GAE estimate is:
 
 where $\lambda \in [0, 1]$ controls the bias-variance trade-off. Setting
 $\lambda = 0$ recovers the 1-step TD advantage; setting $\lambda = 1$
-recovers the full Monte Carlo advantage minus the baseline. The closed-form
-expansion makes the structure transparent:
+makes the critic terms telescope, leaving the Monte Carlo advantage
+$G_t - V_\phi(s_t)$. The expansion makes the structure transparent:
 
 \begin{align}
 \hat{A}_t^{\text{GAE}}
@@ -726,10 +768,25 @@ expansion makes the structure transparent:
 Each term is a TD error at a different future step, discounted by
 $(\gamma\lambda)^l$. For small $\lambda$, the estimate is dominated by
 near-term TD errors and is low-variance but reliant on $V_\phi$. For
-$\lambda$ near 1, all future steps contribute nearly equally, approaching
-the Monte Carlo return. GAE is widely used in modern policy gradient
-algorithms because it provides a principled way to tune this trade-off as
-a single scalar hyperparameter.
+$\lambda$ near 1, distant TD errors keep almost their full $\gamma^l$
+weight, and the estimate approaches the Monte Carlo advantage. GAE is
+widely used in modern policy gradient algorithms because it provides a
+principled way to tune this trade-off as a single scalar hyperparameter.
+
+\textbf{Computing GAE.} On a finite trajectory the sum stops at the last
+step, and the value after a terminal state is taken as zero, so
+$\delta_T = r_T - V_\phi(s_T)$. The estimate is then computed in one
+backward pass over the trajectory with the recursion
+\begin{equation}
+\label{eq:gae_recursion}
+\hat{A}_T^{\text{GAE}} = \delta_T, \qquad
+\hat{A}_t^{\text{GAE}} = \delta_t + \gamma\lambda\, \hat{A}_{t+1}^{\text{GAE}}
+\quad \text{for } t = T-1, \ldots, 0,
+\end{equation}
+which follows from Equation~\ref{eq:gae} by splitting off its first term.
+For a batch of $N$ trajectories of equal length, the rewards and critic
+values are $(N, T+1)$ tensors, and the recursion runs over the time
+dimension for all trajectories at once.
 
 \subsection{The Actor-Critic Training Loop}
 \label{sec:ac_training_loop}
@@ -739,10 +796,10 @@ the three-step structure of Section~\ref{sec:rl_algo_structure}, but with
 the critic providing the variance-reducing baseline that makes the actor
 update tractable. The following traces one complete iteration.
 
-\textbf{Step 1 --- Generate trajectories.} The current actor $\pi_\theta$
+\textbf{Step 1: Generate trajectories.} The current actor $\pi_\theta$
 interacts with the environment for $N$ trajectories. Each trajectory
-$\tau^{(i)} = (s_0, a_0, r_0, s_1, a_1, r_1, \ldots, s_{T-1}, a_{T-1},
-r_{T-1})$ is generated by sampling actions from the policy and recording
+$\tau^{(i)} = (s_0, a_0, r_0, s_1, a_1, r_1, \ldots, s_T, a_T, r_T)$ is
+generated by sampling actions from the policy and recording
 the resulting states and rewards:
 
 \begin{equation}
@@ -755,7 +812,7 @@ r_t = r(s_t, a_t)
 No parameter updates occur during this phase. The actor simply acts and
 the environment responds.
 
-\textbf{Step 2 --- Evaluate the critic.} For every state visited, the
+\textbf{Step 2: Evaluate the critic.} For every state visited, the
 critic $V_\phi$ produces a value estimate. The TD error at each step is:
 
 \begin{equation}
@@ -767,27 +824,31 @@ This is the signed difference between what the critic predicted the state
 was worth ($V_\phi(s_t)$) and what it actually yielded ($r_t + \gamma
 V_\phi(s_{t+1})$). A positive $\delta_t$ means the outcome was better than
 predicted; a negative $\delta_t$ means it was worse. The TD errors are
-then aggregated into GAE advantage estimates (Equation~\ref{eq:gae}):
+then aggregated into GAE advantage estimates (Equation~\ref{eq:gae}),
+computed with the backward recursion of
+Equation~\ref{eq:gae_recursion}:
 
 \begin{equation}
 \label{eq:ac_gae}
-\hat{A}_t = \sum_{l=0}^{\infty} (\gamma\lambda)^l \delta_{t+l}
+\hat{A}_t = \sum_{l=0}^{T-t} (\gamma\lambda)^l \delta_{t+l}
 \end{equation}
 
 and critic targets are formed as $y_t = \hat{A}_t + V_\phi(s_t)$, which
-is the advantage plus the current baseline --- a low-variance estimate
-of the discounted return $G_t$.
+is the advantage plus the current baseline: a lower-variance estimate
+of the discounted return $G_t$. Both $\hat{A}_t$ and $y_t$ are computed
+from the critic before it is updated and are held fixed (detached) in
+Steps 3 and 4.
 
-\textbf{Step 3 --- Update the critic.} The critic parameters $\phi$ are
+\textbf{Step 3: Update the critic.} The critic parameters $\phi$ are
 updated by minimizing the mean squared error between predicted values and
 targets across all collected transitions:
 
 \begin{equation}
 \label{eq:ac_critic_update}
 \nabla_\phi \mathcal{L}(\phi)
-= \nabla_\phi \frac{1}{NT} \sum_{i=1}^{N} \sum_{t=0}^{T-1}
+= \nabla_\phi \frac{1}{N(T+1)} \sum_{i=1}^{N} \sum_{t=0}^{T}
     \tfrac{1}{2}\bigl(V_\phi(s_{i,t}) - y_{i,t}\bigr)^2
-= \frac{1}{NT} \sum_{i,t}
+= \frac{1}{N(T+1)} \sum_{i,t}
     \bigl(V_\phi(s_{i,t}) - y_{i,t}\bigr) \nabla_\phi V_\phi(s_{i,t})
 \end{equation}
 
@@ -795,14 +856,14 @@ Gradient descent on this loss moves $V_\phi$ toward more accurate return
 predictions, which in turn produces better-calibrated advantage estimates
 in the next iteration.
 
-\textbf{Step 4 --- Update the actor.} The actor parameters $\theta$ are
+\textbf{Step 4: Update the actor.} The actor parameters $\theta$ are
 updated by gradient ascent on the advantage-weighted policy gradient. Using
 the Monte Carlo estimate over all collected transitions:
 
 \begin{equation}
 \label{eq:ac_actor_update}
 \nabla_\theta J(\theta)
-\approx \frac{1}{NT} \sum_{i=1}^{N} \sum_{t=0}^{T-1}
+\approx \frac{1}{N(T+1)} \sum_{i=1}^{N} \sum_{t=0}^{T}
     \nabla_\theta \log \pi_\theta(a_{i,t} \mid s_{i,t})\, \hat{A}_{i,t}
 \end{equation}
 
@@ -816,7 +877,7 @@ less likely. Because $\hat{A}_{i,t}$ is centred near zero by construction
 that were genuinely better than the critic's baseline prediction, not
 actions that happened to occur in high-value states.
 
-\textbf{Step 5 --- Repeat.} After both networks are updated, return to
+\textbf{Step 5: Repeat.} After both networks are updated, return to
 Step 1 with the new policy $\pi_{\theta_{\text{new}}}$. As the actor
 improves, the state distribution $\rho^\pi$ shifts, and the critic must
 continually adapt to evaluate the new policy accurately. As the critic
@@ -839,7 +900,7 @@ This chapter has developed the three ideas that underpin modern deep RL.
 The MDP provides the formal language: states, actions, transitions, rewards,
 and discount factor define the problem; the policy parameterized by $\theta$
 defines the agent; and the objective is to maximize expected discounted
-return. The policy gradient theorem provides the optimization method: the
+return. The policy gradient provides the optimization method: the
 gradient of the objective with respect to $\theta$ can be estimated from
 sampled trajectories without differentiating through the environment,
 because environment dynamics cancel in $\nabla_\theta \log p_\theta(\tau)$.
@@ -850,15 +911,20 @@ stabilizing training.
 
 These three ideas compose. REINFORCE is policy gradient without a critic.
 The vanilla actor-critic uses a 1-step TD critic. GAE interpolates between
-them. Modern algorithms like PPO and variants build further on this
-foundation with clipped objectives and multiple epochs of mini-batch
-updates --- all of which will be familiar once the foundations here are
-understood.
+them.
 
-Chapter~\ref{ch:rlhf} applies this framework directly to the problem of
-aligning language models with human preferences. The reward signal there
-is not a handcrafted function but a learned \emph{reward model} trained
-on human comparisons, and the policy being optimized is a language model
-with billions of parameters. The actor-critic architecture, the advantage
-function, and the policy gradient theorem carry over unchanged; what
-changes is the scale and the source of the reward signal.
+Every method in this chapter is \emph{on-policy}: the gradient is an
+expectation over trajectories from the current policy, so once $\theta$
+changes, the samples just collected no longer come from the policy being
+improved. Generating trajectories is expensive, so practical algorithms
+reuse each batch for several updates. Doing so safely requires correcting
+for the gap between the old and new policy and keeping each update small.
+
+Chapter~\ref{ch:rlhf} applies these ideas to language models. The policy
+is a language model with billions of parameters, and the reward comes
+either from a learned \emph{reward model} trained on human comparisons or
+from an automatic check of the answer. That chapter adds the pieces needed
+at this scale: the policy ratio and clipped objective of PPO, which make
+batch reuse safe; a penalty that keeps the policy close to its starting
+point; and GRPO, which replaces the learned critic with a baseline computed
+from several responses to the same prompt.

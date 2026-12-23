@@ -4,3 +4,6 @@
 *.out
 *.toc
 src/book.pdf
+
+# macOS Finder metadata
+.DS_Store

@@ -1,11 +1,12 @@
 \chapter{Introduction to Generative AI: A Historical Perspective}
+\label{ch:introduction}
 
 \section{Introduction}
 
 Generative Artificial Intelligence represents one of the most transformative
 technological developments of the twenty-first century. Unlike traditional AI
 systems that analyze and classify existing data, generative models create new
-content --- text, images, code, music, and more --- that can be fluent,
+content (text, images, code, music, and more) that can be fluent,
 coherent, and sometimes indistinguishable from human-produced work. To
 understand how we arrived at this capability, we must trace the evolution of
 artificial intelligence from its theoretical foundations in the 1940s to the
@@ -48,20 +49,23 @@ theoretical groundwork for all neural networks that would follow.
 
 \textbf{The researchers behind the paper} were as unlikely a pair as the
 field has produced. Warren McCulloch was a gregarious, bearded psychiatrist
-and neuroscientist at the University of Illinois at Chicago, already in his forties and
-well established in academic circles. He had spent years trying to express the
-logic of neural activity in mathematical terms but lacked the formal tools to
-do so. Walter Pitts was seventeen years old, a self-taught mathematical
-prodigy who had run away from an abusive home in Detroit, taught himself
-Greek and Latin to read Bertrand Russell in the original, and written to
-Russell directly to point out errors in \textit{Principia Mathematica} ---
-receiving a serious reply. He had no formal academic affiliation, no degree,
-and no permanent address; McCulloch found him essentially living on the
-streets of Chicago and invited him into his home and laboratory. Their
-collaboration became legendary in the early cybernetics community, and Pitts
-was considered by many of their contemporaries --- including Norbert Wiener
-and John von Neumann --- to be among the most brilliant logicians alive.
-The paper they produced together changed the course of computing.
+and neuroscientist at the University of Illinois College of Medicine in
+Chicago, already in his forties and well established in academic circles. He
+had spent years trying to express the logic of neural activity in
+mathematical terms but lacked the formal tools to do so. Walter Pitts was
+eighteen when they met, a self-taught prodigy who had run away at fifteen
+from an abusive home in Detroit. As a boy he had taught himself Greek, Latin,
+logic, and mathematics in the public library. At twelve he read
+\textit{Principia Mathematica} and wrote to Bertrand Russell to point out
+errors in it, and Russell wrote back inviting him to study at
+Cambridge~\cite{gefter2015pitts}. In Chicago, Pitts had no formal academic
+affiliation, no degree, and no permanent address. In 1942 McCulloch invited
+the homeless young man to live with his family~\cite{smalheiser2000walter}.
+Their collaboration became legendary in the early cybernetics community.
+Norbert Wiener later called Pitts ``without question the strongest young
+scientist whom I have ever met,'' and John von Neumann was equally
+impressed~\cite{gefter2015pitts}. The paper they produced together changed
+the course of computing.
 
 McCulloch and Pitts proposed that neurons could be modeled as binary
 threshold units: each artificial neuron receives multiple inputs, computes a
@@ -87,33 +91,38 @@ mechanism visually.
     x_n$ are multiplied by weights $w_1, \ldots, w_n$ and summed. If the
     weighted sum meets or exceeds the threshold $\theta$, the neuron fires
     (output 1); otherwise it is silent (output 0). The weights were fixed by
-    hand in the original model --- the crucial innovation of \emph{learning}
-    the weights would come fifteen years later with the perceptron.}
+    hand in the original model. The crucial innovation of \emph{learning}
+    the weights came fifteen years later with the perceptron.}
     \label{fig:mcp_neuron}
 \end{figure}
 
 The profound insight of this work was demonstrating that networks of such
 simplified neurons could, in principle, compute any logical function.
-McCulloch and Pitts showed that these networks were Turing complete --- they
-could perform any computation that a digital computer could perform. This
-established a crucial link between neural biology, logic, and computation that
-would inspire researchers for decades.
+McCulloch and Pitts also noted that such a network, if given an external
+memory tape, could compute anything a Turing machine can~\cite{mcculloch1943logical}.
+On its own, without the tape, a finite network is equivalent to a
+finite-state machine, as Stephen Kleene later proved~\cite{kleene1956representation}.
+This established a crucial link between neural biology, logic, and
+computation that would inspire researchers for decades.
 
 The model had important limitations: weights were set by hand rather than
 learned, and the hard threshold produced binary outputs rather than graded
 responses. Despite these constraints, it proved that neural-like computation
 was theoretically viable and planted the seed for adaptive learning systems.
 
-Tragically, Walter Pitts's story does not end triumphantly. In the late
-1950s, a personal falling-out with Norbert Wiener --- rooted partly in
-interpersonal conflicts and partly in the politics of the early cybernetics
-movement --- left Pitts isolated and deeply depressed. He withdrew from
-research, began drinking heavily, and burned much of his unpublished work.
-He died in 1969 at the age of 46, largely forgotten by the mainstream
-scientific community, on the same year that Minsky and Papert published
-their famous critique of the very field he had helped to create. The
-foundational paper he co-authored at seventeen remained one of the most cited
-in the history of neuroscience.
+Tragically, Walter Pitts's story does not end triumphantly. In 1952 Norbert
+Wiener abruptly broke off all contact with Pitts and the rest of McCulloch's
+group, after his wife, Margaret, falsely told him that members of McCulloch's
+circle had seduced their daughter. Wiener never spoke to Pitts again and never
+told him why~\cite{gefter2015pitts}. That loss, followed in 1959 by
+experiments on the frog's eye that undercut his purely logical view of the
+brain, left Pitts isolated and deeply depressed. He began drinking heavily
+and burned his unpublished doctoral dissertation along with years of notes.
+He died in 1969 at the age of 46, largely forgotten by the scientific
+community, in the same year that Minsky and Papert published their famous
+critique of the very field he had helped to create~\cite{smalheiser2000walter}.
+The paper he co-authored at twenty is now recognized as the first
+mathematical model of a neural network.
 
 \subsection{The Perceptron: Learning Emerges (1958)}
 \label{sec:perceptron}
@@ -126,7 +135,7 @@ described both a theoretical model and a physical machine capable of pattern
 recognition.
 
 The perceptron built upon the McCulloch-Pitts neuron but added a critical
-innovation --- a learning algorithm that adjusted weights based on training
+innovation: a learning algorithm that adjusted weights based on training
 examples, gradually improving its ability to classify patterns:
 
 \begin{equation}
@@ -167,7 +176,7 @@ significant optimism.
 The optimism surrounding perceptrons faced a severe challenge in 1969 when
 Marvin Minsky and Seymour Papert published ``Perceptrons''~\cite{minsky1969perceptrons}.
 Through rigorous mathematical analysis, they demonstrated that a single-layer
-perceptron cannot solve the XOR problem --- a simple logical function where
+perceptron cannot solve the XOR problem, a simple logical function where
 the output is true only when the inputs differ. XOR is not linearly separable:
 no single straight line can divide the positive and negative examples in the
 input space.
@@ -182,7 +191,7 @@ The critique was technically correct, but it was also incomplete: the
 limitations applied only to \emph{single-layer} networks, and the problem
 would prove solvable once researchers discovered how to train deeper
 architectures. But that discovery was still seventeen years away. Funding
-for neural network research dried up, ushering in the first ``AI Winter'' ---
+for neural network research dried up, ushering in the first ``AI Winter'':
 a period of reduced interest and investment that lasted through the 1970s.
 
 \section{The Renaissance: Backpropagation and Deep Learning}
@@ -193,13 +202,18 @@ a period of reduced interest and investment that lasted through the 1970s.
 The neural network renaissance began in earnest with the 1986 paper
 \cite{rumelhart1986learning} ``Learning Representations by Back-propagating
 Errors'' by David Rumelhart, Geoffrey Hinton, and Ronald Williams.
-Backpropagation solved the problem Minsky and Papert had identified: how to
-train neural networks with multiple layers.
+The method itself was not new. Seppo Linnainmaa had published the general
+technique, now called reverse-mode automatic differentiation, in
+1976~\cite{linnainmaa1976taylor,griewank2012who}, and Paul Werbos had applied
+it to neural networks in 1982~\cite{werbos1982applications}. Rumelhart
+developed it independently, and the 1986 paper's experiments made it widely
+known. Backpropagation solved the problem Minsky and Papert had identified:
+how to train neural networks with multiple layers.
 
 The algorithm extends gradient descent to networks with hidden layers by
 computing, for each weight, how much that weight contributed to the overall
 error. The key insight is the chain rule of calculus (developed in detail in
-Chapter~2): because the output of each layer feeds into the next, the error
+Chapter~\ref{ch:minimal-math}): because the output of each layer feeds into the next, the error
 signal can be decomposed into a product of local gradients and propagated
 backward through the network, layer by layer:
 
@@ -224,7 +238,7 @@ backward through a network.
     \caption{Backpropagation in a three-layer network. During the forward
     pass (left to right), inputs produce a prediction. During the backward
     pass (right to left), the difference between the prediction and the
-    correct answer --- the error $E$ --- is propagated back through each
+    correct answer (the error $E$) is propagated back through each
     layer. Each weight receives a gradient signal telling it how much to
     change, computed via the chain rule. Layers closer to the output receive
     the signal first; layers closer to the input receive a progressively
@@ -233,7 +247,7 @@ backward through a network.
 \end{figure}
 
 Rumelhart, Hinton, and Williams demonstrated that networks trained with
-backpropagation could learn internal representations --- patterns in the
+backpropagation could learn internal representations: patterns in the
 hidden layers that were not explicitly taught but emerged from the training
 process. These learned representations could capture hierarchical features,
 with early layers learning simple patterns and deeper layers combining them
@@ -248,21 +262,21 @@ representations through gradient descent remains the foundation of deep
 learning today.
 
 \textbf{Nobel Prize recognition.} In October 2024, the Nobel Prize in Physics
-was awarded to John Hopfield and Geoffrey Hinton for foundational work on
-neural networks that enabled machine learning. Hopfield, a physicist at
-Princeton, had in 1982 described a neural network model --- now known as the
-Hopfield network~\cite{hopfield1982neural} --- that could store and retrieve
-memories by minimizing an energy function, drawing a direct analogy between
-neural networks and the physics of spin glasses. Hinton, who appears in this
-chapter as a co-inventor of backpropagation, extended this line of work with
-the Boltzmann machine and later became one of the most influential figures in
-modern deep learning. The Nobel Committee cited their work as providing
-``the physical tools that helped build powerful machine learning.'' The award
-to a physicist and a computer scientist for work on neural networks reflects
-how deeply these ideas have penetrated across scientific disciplines, and it
-represents a formal recognition that the mathematical and physical principles
-underlying modern AI have genuine scientific significance --- not merely
-engineering utility.
+was awarded to John Hopfield and Geoffrey Hinton ``for foundational
+discoveries and inventions that enable machine learning with artificial
+neural networks''~\cite{nobel2024physics}. Hopfield, a physicist then at
+Caltech and now at Princeton, had in 1982 described a neural network model,
+now known as the Hopfield network~\cite{hopfield1982neural}, that could store
+and retrieve memories by minimizing an energy function, drawing a direct
+analogy between neural networks and the physics of spin glasses. Hinton, a
+co-author of the 1986 backpropagation paper described above, built on
+Hopfield's network to create the Boltzmann machine, using tools from
+statistical physics, and later became one of the most influential figures in
+modern deep learning. The award to a physicist and a computer scientist for
+work on neural networks reflects how deeply these ideas have penetrated
+across scientific disciplines. It is a formal recognition that the
+mathematical and physical principles underlying modern AI have genuine
+scientific significance, not merely engineering utility.
 
 \section{The Modern Era: Deep Learning Revolution}
 
@@ -284,8 +298,8 @@ network achieved 16\%. The gap was large enough that it immediately
 redirected the attention of the entire computer vision community.
 
 The architecture combined three key ideas. First, \emph{convolutional layers}
-apply small learned filters across the image --- rather than connecting every
-neuron to every pixel --- capturing local patterns such as edges, textures,
+apply small learned filters across the image, rather than connecting every
+neuron to every pixel. This captures local patterns such as edges, textures,
 and shapes while dramatically reducing the number of parameters. A
 convolutional layer applies a filter $g$ of size $k \times k$ to a local
 patch of the input $f$:
@@ -310,7 +324,7 @@ Figure~\ref{fig:convolution} illustrates a filter sliding across an image.
     \label{fig:convolution}
 \end{figure}
 
-Second, \emph{ReLU activations} --- $f(x) = \max(0, x)$ --- replaced
+Second, \emph{ReLU activations}, $f(x) = \max(0, x)$, replaced
 traditional sigmoid functions, accelerating training by avoiding vanishing
 gradients. Third, training on \emph{GPUs} made it feasible to process
 millions of images in reasonable time, demonstrating that scale and
@@ -320,14 +334,14 @@ The deeper lesson of ImageNet was that deep networks could learn
 \emph{hierarchical representations}: early layers detect edges and colors,
 middle layers detect textures and shapes, and late layers detect object
 parts and categories. This hierarchical structure proved to be as important
-for generation as for recognition --- to generate a realistic image of a
+for generation as for recognition: to generate a realistic image of a
 cat, a model must understand what a cat is at multiple levels of abstraction.
 
 \subsection{From Sequential to Parallel: The Problem That Transformers Solved}
 \label{sec:rnn_limitation}
 
-By the mid-2010s, the dominant approach to processing sequences --- text,
-speech, time series --- was the \emph{recurrent neural network} (RNN) and
+By the mid-2010s, the dominant approach to processing sequences (text,
+speech, time series) was the \emph{recurrent neural network} (RNN) and
 its more capable variant, the Long Short-Term Memory network (LSTM). These
 models processed a sequence one element at a time, maintaining a hidden
 state that carried information forward from earlier positions:
@@ -352,7 +366,7 @@ Transformer.
     bottleneck for long sequences and making training slow because steps
     cannot be parallelized. Right: a Transformer processes all tokens
     simultaneously, with each token attending directly to every other token.
-    There is no intermediate chain --- any two positions are one step apart.}
+    There is no intermediate chain: any two positions are one step apart.}
     \label{fig:rnn_vs_transformer}
 \end{figure}
 
@@ -360,8 +374,8 @@ The sequential nature of RNNs created two serious problems. First, training
 could not be parallelized across the sequence, making it slow on modern
 hardware. Second, information from early in the sequence had to travel
 through many intermediate hidden states to reach later positions, making it
-difficult for the model to reliably connect information across long distances ---
-even with LSTMs' gating mechanisms designed to address this. These were
+difficult for the model to reliably connect information across long distances,
+even with the gating mechanisms LSTMs added to address this. These were
 fundamental architectural constraints, not implementation issues.
 
 \subsection{Attention Is All You Need: The Transformer (2017)}
@@ -407,11 +421,11 @@ The Transformer's advantages over recurrent networks were immediate and
 decisive. Because all attention computations happen in parallel, training
 could exploit modern GPU hardware far more effectively than sequential
 processing. Because any two positions communicate directly through the
-attention mechanism, there is no degradation over distance --- a word at
+attention mechanism, there is no degradation over distance: a word at
 position 1 and a word at position 500 are equally accessible to each other.
 The architecture also proved remarkably scalable: performance improved
 reliably as models grew larger and were trained on more data, a property
-we explore in depth in Chapter~4.
+we explore in depth in Chapter~\ref{ch:pretraining}.
 
 \section{From Transformers to Generative AI}
 \label{sec:transformers_to_genai}
@@ -425,24 +439,27 @@ Transformer, produced the generative AI systems we see today.
 \textbf{Pretraining at scale.} The Transformer's parallelism made it
 practical to train on datasets of unprecedented size. Researchers found
 that as models grew larger and training data grew larger, performance
-improved predictably --- following \emph{scaling laws} that showed loss
+improved predictably, following \emph{scaling laws} that showed loss
 decreasing as a power function of model size and data volume. This meant
 that investing in scale produced reliable returns, incentivizing a
 sustained increase in model size from millions of parameters in the late
 2010s to hundreds of billions by the early 2020s. Crucially, a model
 pretrained on a large general corpus could be adapted to specific tasks
-with far less data than would be required to train from scratch --- the
+with far less data than would be required to train from scratch, because the
 knowledge learned during pretraining transferred.
 
 \textbf{Unified token representation across modalities.} Text, images,
 audio, and other signals can all be represented as sequences of discrete
 tokens. Text is tokenized into subword units; images are divided into
 patches and encoded as visual tokens; audio waveforms can be discretized
-into acoustic tokens. Once all modalities are expressed as token sequences,
-the same Transformer architecture and the same training objective ---
-predict the next token --- applies uniformly across them. This unification
-enabled a single class of model to span text generation, image synthesis,
-code completion, and scientific prediction within a common framework.
+into acoustic tokens. Once modalities are expressed as token sequences, the
+same Transformer architecture and the same training objective, predicting the
+next token, can be applied to all of them. This unification let a single
+class of model span text generation, code completion, image understanding,
+and scientific prediction within a common framework. Images and video are
+often generated a different way, by flow and diffusion models that transform
+noise into data (Chapter~\ref{ch:flow-models}), and these models can also use
+the Transformer as their backbone~\cite{peebles2023scalable}.
 
 \textbf{From task-specific to general-purpose models.} Earlier machine
 learning systems were designed for specific tasks: one model for translation,
@@ -452,12 +469,12 @@ capabilities that transferred across tasks without task-specific
 architectures. The same model weights could translate, summarize,
 answer questions, write code, and generate images by virtue of having
 internalized broad statistical regularities of the training data.
-Conditioning on a prompt --- as described in Chapter~3 --- allowed users
+Conditioning on a prompt, as described in Chapter~\ref{ch:core-concepts}, allowed users
 to direct these general capabilities toward specific tasks without
 retraining the model.
 
-Together, these three developments --- scale, unified tokenization, and
-generality --- transformed the Transformer from a translation system into the
+Together, these three developments (scale, unified tokenization, and
+generality) transformed the Transformer from a translation system into the
 foundation for modern generative AI. The mathematical and conceptual tools
 that make this possible are the subject of the remaining chapters.
 
@@ -468,8 +485,11 @@ setbacks, and breakthroughs. Several themes stand out.
 
 \textbf{Ideas persist.} The weighted sum of inputs that McCulloch and Pitts
 wrote down in 1943 appears, in more sophisticated form, in every transformer
-layer operating today. The gradient-based learning rule that Rosenblatt
-proposed in 1958 is the foundation of backpropagation and modern optimizers.
+layer operating today. The perceptron rule that Rosenblatt proposed in 1958
+introduced the principle of learning from mistakes: adjust each weight in
+proportion to the error. Because the perceptron's outputs were all-or-nothing,
+the rule was not itself gradient descent, but backpropagation and modern
+optimizers apply the same principle through the gradient of a smooth loss.
 Fundamental mathematical structures have proven more durable than any
 particular implementation.
 
@@ -480,8 +500,8 @@ sequential bottleneck of recurrent networks defined the problem that the
 Transformer solved. Constraints have repeatedly been the most productive
 direction-setters in the field.
 
-\textbf{Scale amplifies.} At every stage, increases in scale --- data,
-computation, model size --- have unlocked capabilities that seemed out of
+\textbf{Scale amplifies.} At every stage, increases in scale (data,
+computation, model size) have unlocked capabilities that seemed out of
 reach at smaller scales. The deep learning revolution of 2012 required
 GPUs and millions of labeled images. The generative AI revolution of the
 2020s required transformer architectures and trillions of tokens. In both
@@ -493,10 +513,12 @@ Nobel Prize in Physics awarded to Hopfield and Hinton marks a formal
 acknowledgment that neural network research has produced ideas of genuine
 scientific depth, not merely engineering utility.
 
-Chapter~2 develops the mathematical foundations --- linear algebra,
-probability, and calculus --- that underlie everything described here.
-Chapter~3 formalizes what it means to generate: probability distributions,
-conditioning, and the statistical structure of language and images that
-makes generation possible. Chapter~4 describes the transformer architecture
-in full technical detail. By the end of those chapters, every equation
-in this historical overview will have been derived from first principles.
+Chapter~\ref{ch:minimal-math} develops the mathematical foundations that
+underlie everything described here: linear algebra, probability, and
+calculus. Chapter~\ref{ch:core-concepts} formalizes what it means to
+generate: probability distributions, conditioning, and the statistical
+structure of language and images that makes generation possible.
+Chapter~\ref{ch:architectures} describes the transformer architecture in full
+technical detail. By the end of those chapters, the two equations at the
+heart of this overview, the chain rule behind backpropagation and scaled
+dot-product attention, will have been developed in full.
