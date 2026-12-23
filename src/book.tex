@@ -1,9 +1,13 @@
 \documentclass{book}
 \usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
 \usepackage{amsmath}
 \usepackage{amsthm}
-\usepackage{amsfonts}
-\usepackage{amssymb}
+% Fonts: Palatino-style text (TeX Gyre Pagella) with matching math.
+% newpxmath provides the AMS symbols, so amsfonts/amssymb are not loaded.
+\usepackage{newpxtext}
+\usepackage{newpxmath}
+\usepackage{microtype} % finer spacing and fewer overfull lines
 \usepackage{geometry}
 \usepackage{listings}
 \usepackage{xcolor}
