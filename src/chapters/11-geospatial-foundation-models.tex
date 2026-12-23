@@ -1157,9 +1157,9 @@ interlocking components:
     \item \textbf{Geometric primitives layer.} Every physical feature
     in the driving environment is stored as a typed geometric object
     in the local ENU frame
-    $\mathcal{F}_{enu} = \{ \mathbf{O}_{local}, \mathbf{\hat{e}},
-    \mathbf{\hat{n}}, \mathbf{\hat{u}} \}$, where $\mathbf{\hat{e}}$
-    points East, $\mathbf{\hat{n}}$ points North, and $\mathbf{\hat{u}}$
+    $\mathcal{F}_{enu} = \{ \mathbf{O}_{local}, \hat{\mathbf{e}},
+    \hat{\mathbf{n}}, \hat{\mathbf{u}} \}$, where $\hat{\mathbf{e}}$
+    points East, $\hat{\mathbf{n}}$ points North, and $\hat{\mathbf{u}}$
     points Up relative to the WGS~84 ellipsoid at $\mathbf{O}_{local}$:
 
     \begin{itemize}
@@ -1197,7 +1197,7 @@ interlocking components:
         in ENU coordinates, $\mathbf{s} = (w, h, d)$ are the
         dimensions in metres (width, height, depth), and
         $\theta \in [0, 2\pi)$ is the yaw angle measured from the
-        East axis $\mathbf{\hat{e}}$ in the horizontal ENU plane.
+        East axis $\hat{\mathbf{e}}$ in the horizontal ENU plane.
 
         \item \emph{Road surface}: A triangulated mesh
         $\mathcal{T} = (\mathcal{V}, \mathcal{F})$ where:
@@ -1213,7 +1213,7 @@ interlocking components:
             \{\text{asphalt}, \allowbreak\text{concrete}, \allowbreak\text{gravel}\}$.
             \item Potholes are identified as subsets of faces
             $\mathcal{F}_{pothole} \subset \mathcal{F}$ with high
-            local variance in the surface normal $\mathbf{\hat{n}}_f$.
+            local variance in the surface normal $\hat{\mathbf{n}}_f$.
         \end{itemize}
     \end{itemize}
 
@@ -1510,29 +1510,32 @@ Step 1: compute the Euclidean norm:
 \[
 \begin{aligned}
   \|\mathbf{X}\| &= \sqrt{4{,}200{,}952^2 + 168{,}601^2 + 4{,}779{,}888^2} \\
-               &\approx \sqrt{1.764 \times 10^{13} + 2.842 \times 10^{10}
+               &\approx \sqrt{1.765 \times 10^{13} + 2.843 \times 10^{10}
                + 2.285 \times 10^{13}}
-               \approx 6{,}390{,}618\ \text{m},
+               \approx 6{,}365{,}827\ \text{m},
 \end{aligned}
 \]
-consistent with the expected mean Earth radius of $\approx 6{,}371$
-km, offset slightly by the tower's latitude and altitude above the
-ellipsoid.
+about 5 km less than the mean Earth radius of $\approx 6{,}371$ km.
+That is expected: the Earth is flattened at the poles, and at this
+latitude (about $48.8^\circ$) the ellipsoid's surface is about
+6,366 km from the center. Note that $\|\mathbf{X}\|$ is not the
+$N + h$ of Section~\ref{sec:ecef}: $N$ is the ellipsoid's radius of
+curvature, not the point's distance from the center.
 
 Step 2: normalize to obtain the unit vector:
 \[
   \hat{\mathbf{p}} = \frac{\mathbf{X}}{\|\mathbf{X}\|}
-  = \frac{1}{6{,}390{,}618}
+  = \frac{1}{6{,}365{,}827}
     \begin{pmatrix}4{,}200{,}952\\168{,}601\\4{,}779{,}888\end{pmatrix}
   \approx
-  \begin{pmatrix}0.65736\\0.02638\\0.74801\end{pmatrix}.
+  \begin{pmatrix}0.65992\\0.02649\\0.75087\end{pmatrix}.
 \]
-We can verify that $\|\hat{\mathbf{p}}\| = \sqrt{0.65736^2 + 0.02638^2
-+ 0.74801^2} \approx 1.000$ as required.
+We can verify that $\|\hat{\mathbf{p}}\| = \sqrt{0.65992^2 + 0.02649^2
++ 0.75087^2} \approx 1.000$ as required.
 
 The unit vector $\hat{\mathbf{p}}$ encodes exactly the same latitude
-and longitude as the original ECEF point --- the normalization has
-discarded only the radial distance of $\approx$6,391 km from Earth's
+and longitude as the original ECEF point: the normalization has
+discarded only the radial distance of $\approx$6,366 km from Earth's
 center, which carries no information about \emph{where on the surface}
 the point lies.  
  
