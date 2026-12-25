@@ -150,15 +150,28 @@ different experts, so a step reads the weights of more experts, approaching
 all of them as the batch grows. The compute savings remain, but the
 bandwidth savings shrink.
 
-Third, large MoE models spread their experts across devices, a layout called
-expert parallelism (Section~\ref{sec:expert_parallelism}). Each MoE layer
-then needs two All-to-All exchanges: one to send tokens to the devices that
-hold their selected experts, and one to return the results. If the router
-sends most tokens to a few experts, the devices holding them become
-bottlenecks while others sit idle. The load-balancing methods applied during
-training (Section~\ref{sec:moe}) reduce this risk, but the traffic seen in
-production may differ from the training data, so serving systems also
-monitor and rebalance expert load.
+Third, large MoE models spread their experts across devices with expert
+parallelism (Section~\ref{sec:expert_parallelism}), and both of its cases
+occur in serving. When attention runs with tensor parallelism, every device
+in the group holds the same tokens, so no tokens move: each device computes
+the experts it holds, and an All-Reduce combines the results. Large
+deployments instead run attention with data parallelism, each group of
+devices serving its own requests, and spread the experts across all the
+groups so that each expert receives tokens from many requests. This brings
+back the two All-to-All exchanges per MoE layer. DeepSeek-V3's deployment
+combines both. Its prefill stage runs attention with 4-way tensor parallelism
+and 8-way data parallelism on 32 GPUs, and the MoE layers with 32-way expert
+parallelism so that each expert processes a large enough batch. Its decode
+stage uses 320 GPUs with one routed expert per GPU~\cite{deepseek2024v3}.
+
+If the router sends most tokens to a few experts, the devices holding them
+become bottlenecks while others sit idle. The load-balancing methods applied
+during training (Section~\ref{sec:moe}) reduce this risk, but the traffic
+seen in production may differ from the training data. DeepSeek-V3 therefore
+deploys \emph{redundant experts}: it measures expert load on live traffic,
+places extra copies of the most heavily used experts on additional GPUs, and
+updates the choice periodically, for example every 10
+minutes~\cite{deepseek2024v3}.
 
 \section{Flash Attention}
 \label{sec:flash_attention}

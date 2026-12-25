@@ -1,0 +1,2062 @@
+%% ============================================================
+%%  Chapter: Foundational Models for Geo-spatial Base Maps and HD Maps
+%%  Split from Chapter 11 (December 2026): spatial tokenization,
+%%  multi-modal fusion, and the GFM family.
+%% ============================================================
+
+\chapter{Foundational Models for Geo-spatial Base Maps and HD Maps}
+\label{ch:geospatial_fm}
+
+Chapter~\ref{ch:geospatial_fundamentals} established the coordinate
+frames, height references, sensor models and map representations of
+the geo-spatial world.  This chapter builds a
+\textbf{Geo-spatial Foundational Model} (GFM) on top of them.  It
+develops the two technical challenges that stand between georeferenced
+sensor data and a Transformer: \textbf{spatial tokenization}, turning
+the Earth's curved surface into a sequence of tokens that preserves
+locality, and \textbf{multi-modal fusion}, bringing imagery and LiDAR
+into one embedding space so that the model can learn how a texture in
+an image relates to a 3D shape in a point cloud.  It closes with the
+family of model configurations that the same machinery supports.
+
+% ------------------------------------------------------------------
+\section{Spatial Tokenization via Space-Filling Curves}
+\label{sec:tokenization_spatial}
+% ------------------------------------------------------------------
+ 
+With the distortion-free global coordinate system of
+Chapter~\ref{ch:geospatial_fundamentals} in place, we now face the
+second challenge: discretizing the continuous curved surface of
+the Earth into a finite set of \emph{tokens} that a Transformer can
+process.  In Chapter~\ref{ch:architectures} we tokenized images by dividing the pixel grid
+into fixed-size patches~\cite{dosovitskiy2021vit}.  The geo-spatial
+equivalent must handle two complications that images do not have:
+(1) the domain is a curved surface, not a flat rectangle, so a regular
+grid of latitude/longitude cells produces wildly unequal physical
+sizes; and (2) the model must generalize across the globe, so the
+tokenization must work equally well near the equator and near the
+poles.
+ 
+\subsection{The S2 Geometry: Equal-Area Discretization of the Sphere}
+\label{sec:s2}
+
+The \textbf{S2 Geometry Library}~\cite{s2geometry} (originally
+developed at Google for geo-spatial indexing) solves both problems
+with a two-step construction: it projects the sphere onto a cube,
+then subdivides the cube faces into a hierarchy of cells.  Before
+describing these two steps, however, we must clarify the connection
+between the ECEF coordinate system established in
+Section~\ref{sec:ecef} and the \emph{unit sphere} $\mathbb{S}^2$ that
+S2 operates on.
+ 
+\paragraph{From Geodetic Coordinates to the Unit Sphere.}
+
+The unit sphere $\mathbb{S}^2$ is the set of all vectors of unit
+length in the ECEF space of Section~\ref{sec:ecef}.  S2 places a
+location on it directly from its latitude and longitude, treating the
+geodetic latitude $\phi$ as if it were a latitude on a sphere:
+
+\begin{equation}
+  \hat{\mathbf{p}}(\phi, \lambda) =
+  \begin{pmatrix}
+    \cos\phi\cos\lambda \\ \cos\phi\sin\lambda \\ \sin\phi
+  \end{pmatrix}
+    \in \mathbb{S}^2, \qquad \|\hat{\mathbf{p}}\| = 1.
+  \label{eq:ecef_to_sphere}
+\end{equation}
+
+This is the up vector $\hat{\mathbf{u}}$ of the ENU frame at
+$(\phi, \lambda)$ (the third row of
+Equation~\eqref{eq:enu_rotation}).  An ECEF point from a georeferenced
+satellite pixel (Section~\ref{sec:sensor_georef}) or LiDAR return
+(Equation~\ref{eq:lidar_georef}) is therefore first converted back to
+geodetic coordinates and then mapped to $\mathbb{S}^2$ with
+Equation~\eqref{eq:ecef_to_sphere}.  Simply normalizing the ECEF
+vector, $\mathbf{X} / \|\mathbf{X}\|$, would give a slightly
+different point: its direction corresponds to the \emph{geocentric}
+latitude $\phi'$ of Figure~\ref{fig:N_phi}, which at Paris is
+$0.19^\circ$ (about 21 km) south of the geodetic latitude, so it would
+land in a different cell from the one that standard S2 software
+assigns.
+
+\paragraph{Worked Example.}
+
+We continue with the Eiffel Tower, $\phi = 48.8584^\circ$,
+$\lambda = 2.2945^\circ$, using the sines and cosines computed in
+Section~\ref{sec:enu}:
+\[
+  \hat{\mathbf{p}} =
+  \begin{pmatrix}
+    0.65792 \times 0.99920 \\ 0.65792 \times 0.04004 \\ 0.75309
+  \end{pmatrix}
+  \approx
+  \begin{pmatrix}0.65739\\0.02634\\0.75309\end{pmatrix}.
+\]
+Its length is 1 by construction, since
+$\cos^2\phi\,(\cos^2\lambda + \sin^2\lambda) + \sin^2\phi = 1$.
+The height $h$ plays no part: the tower's base and its tip map to
+the same point on $\mathbb{S}^2$, which records only \emph{where on
+the surface} a point lies.  (Normalizing the ECEF coordinates of the
+tower tip from Section~\ref{sec:ecef} instead would give
+$(0.65990, 0.02644, 0.75089)$, the geocentric direction.)
+ 
+\paragraph{The Spheroid Approximation.}
+ 
+A careful reader will notice that we are projecting onto a perfect
+unit \emph{sphere}, not the WGS~84 oblate \emph{spheroid}.  This is a
+deliberate approximation.  The Earth's flattening $f \approx 1/298$
+(Section~\ref{sec:ecef}) means that the true spheroid deviates from a
+perfect sphere by at most $0.34\%$ in radius.  For the purpose of
+\emph{spatial indexing} (deciding which S2 cell a point belongs to)
+this deviation is harmless: two points that are neighbors on the
+spheroid are neighbors on the sphere, and a cell's size in meters
+differs only slightly from what its size on a sphere of radius
+6,371 km would suggest.  The small positional error
+introduced by treating the spheroid as a sphere is corrected exactly
+by the sub-cell ENU offset $\boldsymbol{\delta}$ in the hierarchical
+token design (Equation~\ref{eq:token_design}): the cell assignment
+gives the coarse address on the sphere, and $\boldsymbol{\delta}$
+carries the residual correction back to the true spheroid surface.
+The two together recover centimeter-level geodetic accuracy without
+ever requiring S2 to operate on the full ellipsoidal geometry.
+
+%--------------------------------------------------------------------
+\subsubsection{Cube Projection and Area Normalization}
+%--------------------------------------------------------------------
+ 
+The unit sphere $\mathbb{S}^2$ is first projected outward onto the six
+faces of a circumscribed cube.  Conceptually, imagine placing the Earth
+inside a cube whose faces are each tangent to the sphere at the centre
+of a face.  Every point on the sphere is then mapped to a unique point
+on one of the six cube faces by extending a ray from the sphere's centre
+through the surface point until it strikes the cube.
+ 
+This projection is known as the \textbf{gnomonic} (or central)
+projection~\cite{snyder1987map}.  The face is chosen by the component
+of $\hat{\mathbf{p}} = (x, y, z)$ with the largest absolute value, and
+S2 numbers the faces $0$ to $5$ as $+x, +y, +z, -x, -y, -z$: face 0
+is centered on $(0^\circ\text{N}, 0^\circ\text{E})$, face 1 on
+$(0^\circ\text{N}, 90^\circ\text{E})$, face 2 on the North Pole, and
+faces 3 to 5 on the opposite points.  On the chosen face, the
+gnomonic coordinates are the two remaining components divided by the
+largest one.  For face 2 ($z$ largest and positive), S2 uses
+\begin{equation}
+  (u, v) = \left(-\frac{x}{z},\; -\frac{y}{z}\right),
+  \quad u, v \in [-1, 1].
+  \label{eq:gnomonic}
+\end{equation}
+The other faces use the analogous ratios, with signs and axis order
+chosen per face so that the Hilbert curve introduced below runs
+continuously from one face to the next~\cite{s2geometry}.  Each face covers exactly $1/6$ of the sphere's total
+surface area. A natural question arises at the boundaries between cube
+faces: if a point on the unit sphere lies exactly on the edge shared
+by two faces (satisfying, for example, $|x| = |z|$ with
+$|x| \geq |y|$), which face does it belong to?  Similarly, a point
+at a cube corner satisfies $|x| = |y| = |z|$ and is equidistant from
+three faces simultaneously.  The S2 library resolves all such ties by
+a \textbf{strict face-priority convention}: the six faces are assigned
+a fixed precedence order, and a point that lies on the boundary
+between two or more faces is always assigned to the highest-priority
+face among those that could claim it~\cite{s2geometry}.  The specific
+priority order is an implementation choice (the library's own
+documentation calls the result for boundary points ``arbitrary but
+repeatable''), but the choice is made once and held fixed throughout
+the library.  The consequence is that the tiling of $\mathbb{S}^2$
+by S2 cube faces is a true \textbf{partition}: every point on the
+sphere belongs to exactly one face, with no gaps and no
+double-counting.
+
+However, the raw gnomonic projection introduces a severe distortion
+when viewed from the perspective of the unit sphere.  Although the
+projection divides each cube face into a regular grid of equal-sized
+squares in the $(u, v)$ plane, these equal-sized squares do \emph{not}
+correspond to equal patches of surface area on $\mathbb{S}^2$.  At the
+center of a face the cube touches the sphere, so a small square there
+maps to a patch of almost the same area.  Near a corner the cube
+surface is $\sqrt{3}$ times farther from the center and tilted away
+from it, so a square of the same size there subtends a much smaller
+solid angle and covers a much smaller patch of sphere.  Precisely, a
+small cell at $(u, v)$ covers a sphere area proportional to
+$(1 + u^2 + v^2)^{-3/2}$, so the largest cells (at the center) are
+$3^{3/2} \approx 5.2$ times the area of the smallest (at the
+corners)~\cite{s2geometry}.  For a spatial index whose purpose is to
+assign approximately equal amounts of Earth's surface to each cell,
+this level of distortion is unacceptable: tokens that are identical
+in $(u, v)$ size would represent patches of the Earth's surface that
+vary by a factor of five in physical area, introducing a systematic
+and spatially inconsistent resolution bias into any model trained on
+them.
+ 
+S2 therefore replaces the raw gnomonic coordinates $(u, v)$ with a
+\textbf{modified quadratic transformation} to produce adjusted
+coordinates $(s, t) \in [0, 1]$~\cite{s2geometry}:
+\begin{equation}
+  s(u) =
+  \begin{cases}
+    \tfrac{1}{2}\sqrt{1 + 3u} & \text{if } u \geq 0, \\[4pt]
+    1 - \tfrac{1}{2}\sqrt{1 - 3u} & \text{if } u < 0,
+  \end{cases}
+  \label{eq:s2_quadratic}
+\end{equation}
+and symmetrically for $t(v)$.  Cells are then cut as equal squares in
+$(s, t)$.  Near the face center the transformation stretches $s$
+relative to $u$, so each $(s, t)$ cell covers a \emph{smaller} piece
+of the $(u, v)$ square; near the edges it compresses $s$, so each cell
+covers a \emph{larger} piece.  This offsets the gnomonic distortion:
+the cells that would have been too large on the sphere (near the
+center) shrink, and those that would have been too small (near the
+edges and corners) grow.  The largest-to-smallest area ratio across
+all cells at a level drops from $\approx 5.2$ to
+$\approx 2.1$~\cite{s2geometry}, a reduction of about 2.5 times.
+
+ \begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.88\textwidth]{images/s2_area_distortion.png}
+  \caption{Cell area distortion on a single S2 cube face before and
+    after the quadratic transformation.
+    Each face is cut into an $8 \times 8$ grid, and color shows each
+    cell's area on the sphere relative to the smallest cell on that
+    face (computed numerically).
+    \emph{(Left)} With equal cells in the gnomonic coordinates
+    $(u, v)$, cells at the face center are the largest and cells at
+    the corners the smallest; on this grid the ratio is 3.8, and it
+    approaches 5.2 as the cells become small.
+    \emph{(Right)} With equal cells in $(s, t)$ after S2's quadratic
+    transformation (Equation~\ref{eq:s2_quadratic}), area is far more
+    uniform; the smallest cells are now at the corners and at the
+    midpoints of the edges.  The ratio on this grid is 1.6, and it
+    approaches S2's reported worst case of 2.1 as the cells become
+    small~\cite{s2geometry}.}
+  \label{fig:s2_distortion}
+\end{figure}
+
+% ------------------------------------------------------------------
+% Paragraph: Why the quadratic transformation is not arbitrary
+% ------------------------------------------------------------------
+ 
+\noindent Why this particular formula?  Any valid remapping must
+satisfy $s(-1) = 0$, $s(0) = \tfrac{1}{2}$, and $s(1) = 1$, so that
+the full range of gnomonic coordinates maps onto the full unit square
+without gaps or overlaps.  The ideal choice would undo the gnomonic
+projection's angular distortion exactly: the \emph{tangent}
+transformation $s(u) = \frac{2}{\pi}\bigl(\arctan u +
+\frac{\pi}{4}\bigr)$ makes equal steps in $s$ equal steps in angle,
+and brings the area ratio down to $\approx 1.41$.  But each
+$\arctan$ call costs about as much as all the other arithmetic in
+converting a point to a cell ID, so it makes that conversion about
+3 times slower.  S2's quadratic formula is a cheap approximation to
+the tangent transformation, needing only one square root per
+coordinate; its area ratio of $\approx 2.1$ is close to the tangent's
+at a fraction of the cost~\cite{s2geometry}.  It is an engineering
+choice, not the only formula with these properties.
+
+\paragraph{Worked Example.}
+
+We trace the Eiffel Tower unit vector computed in the previous
+section,
+\[
+  \hat{\mathbf{p}} = (x,\, y,\, z)
+  \approx (0.65739,\; 0.02634,\; 0.75309),
+\]
+through the two-step cube projection.
+
+\medskip
+\noindent\textbf{Face assignment.}
+We compare the absolute values of the three components:
+\[
+  |x| = 0.65739, \qquad |y| = 0.02634, \qquad |z| = 0.75309.
+\]
+Since $|z|$ is the largest and $z > 0$, the point lies on
+\textbf{face 2}, the face centered on the North Pole.  Had $|x|$ been
+the largest, with $x > 0$, it would have been on face 0, centered on
+$(0^\circ\text{N}, 0^\circ\text{E})$.
+
+\medskip
+\noindent\textbf{Gnomonic projection.}
+Applying Equation~\eqref{eq:gnomonic}:
+\[
+  u = -\frac{x}{z} = -\frac{0.65739}{0.75309} \approx -0.8729,
+  \qquad
+  v = -\frac{y}{z} = -\frac{0.02634}{0.75309} \approx -0.0350.
+\]
+Both values lie in $[-1, 1]$ as required.  The point is close to the
+edge of the face in the $u$ direction ($|u| \approx 0.87$, where
+$|u| = 1$ is the face boundary) and close to the face's center line in
+the $v$ direction.  This reflects the Eiffel Tower's latitude: the
+edges of face 2 lie at latitude $45^\circ$ at their midpoints (and
+$35.3^\circ$ at the corners), so a point at $48.9^\circ$N near the
+prime meridian is just inside the face, close to its edge.
+
+\medskip
+\noindent\textbf{Quadratic transformation.}
+Since $u = -0.8729 < 0$, we apply the second branch of
+Equation~\eqref{eq:s2_quadratic}:
+\[
+  s = 1 - \tfrac{1}{2}\sqrt{1 - 3u}
+    = 1 - \tfrac{1}{2}\sqrt{1 + 3 \times 0.8729}
+    = 1 - \tfrac{1}{2}\sqrt{3.6188}
+    \approx 1 - \tfrac{1}{2} \times 1.9023
+    \approx 0.0488.
+\]
+Since $v = -0.0350 < 0$ as well:
+\[
+  t = 1 - \tfrac{1}{2}\sqrt{1 - 3v}
+    = 1 - \tfrac{1}{2}\sqrt{1.1049}
+    \approx 1 - \tfrac{1}{2} \times 1.0512
+    \approx 0.4744.
+\]
+The adjusted coordinates $(s, t) \approx (0.0488,\; 0.4744)$ lie in
+$[0, 1]^2$ as required.  For comparison, a plain linear remapping
+$s = (u + 1)/2$ would give $(0.0635,\; 0.4825)$.  The quadratic
+transformation has moved $s$, near the edge, closer to the edge,
+because there each step in $s$ spans a larger step in $u$; and it
+has moved $t$, near the center line, slightly farther from the
+center, because there each step in $s$ or $t$ spans a smaller step
+in $u$ or $v$.  It is the $(s, t)$ coordinates that are handed to the
+hierarchical subdivision step.
+
+%--------------------------------------------------------------------
+\subsubsection{Hilbert Curves: Locality-Preserving Linearization}
+\label{sec:hilbert}
+%--------------------------------------------------------------------
+
+After the cube projection and area normalization of the previous
+subsection, each of the six cube faces is represented as a unit square
+$[0,1]^2$ in $(s,t)$ coordinates.  A Transformer consumes a 1-D
+sequence of tokens, not a 2-D plane.  We therefore need a principled
+way to map every point $(s,t) \in [0,1]^2$ to a position on a 1-D
+line, such that points that are close together in the 2-D square end
+up close together in the 1-D sequence.  This section develops that
+mapping.
+
+\paragraph{The Discretization and Ordering Problem.}
+
+To produce a finite sequence of tokens, we first discretize the
+continuous unit square into a grid.  The grid resolution is a free
+parameter: a $2 \times 2$ grid produces 4 cells per face, a
+$4 \times 4$ grid produces 16, an $8 \times 8$ grid produces 64, and
+in general a $2^n \times 2^n$ grid produces $4^n$ cells.  How fine
+this grid should be, and how S2 organizes multiple resolution
+levels into a single hierarchy, is the subject of the next
+subsection.  What concerns us here is a more fundamental question
+that applies \emph{regardless of grid resolution}: given a
+$2^n \times 2^n$ grid of cells on the unit square, in what
+\textbf{order} should we arrange them into a 1-D sequence?
+
+The naive answer is \textbf{raster order}: number cells left to
+right, row by row, exactly as one reads a page of text.  Raster order
+has a serious flaw for spatial data.  A cell and the cell directly
+above it are immediate spatial neighbors, yet they are $2^n$ steps
+apart in the raster sequence (the full width of the grid).  And at
+the end of each row the sequence jumps back across the whole grid:
+the last cell of row $k$ and the first cell of row $k+1$ are
+consecutive in the sequence but on opposite sides of the square.  At
+scale, a local attention window of width
+$w$ in raster order covers a long thin horizontal strip of the $(s,t)$
+square rather than a spatially coherent patch, because the window
+wraps across row boundaries that may span large spatial gaps.  Any
+Transformer trained on such a sequence must learn to ignore the
+spurious long-range sequence distances introduced by these row-wrap
+artifacts, wasting model capacity that a better ordering could
+save.
+
+\paragraph{Space-Filling Curves.}
+
+Intuitively, a \textbf{space-filling curve} is a continuous mapping
+$H: [0,1] \to [0,1]^2$ whose image covers every point of the unit
+square as its parameter sweeps from 0 to 1~\cite{sagan1994space}.
+Such a curve is surjective by construction (every point in
+$[0,1]^2$ is visited), but it is \emph{not} injective: the
+continuous limiting curve must self-intersect and revisit points in
+order to fill the 2-D plane from a 1-D parameter.  This means the
+inverse $H^{-1}: [0,1]^2 \to [0,1]$ is not well-defined for the
+continuous curve, and one cannot use it directly to assign a unique
+scalar index to a 2-D point.
+
+The resolution is to work entirely in the \textbf{discrete} setting,
+where this ambiguity disappears.  On a finite $2^n \times 2^n$ grid,
+a space-filling curve is defined not as a continuous limit but as a
+\emph{bijection} between the set of grid cells and the set of integer
+indices $\{0, 1, \ldots, 4^n - 1\}$: every cell is visited exactly
+once, and every index is assigned to exactly one cell.  Both the
+forward mapping $H: \{0, \ldots, 4^n-1\} \to \{0,\ldots,2^n-1\}^2$
+and its inverse $H^{-1}: \{0,\ldots,2^n-1\}^2 \to \{0,\ldots,4^n-1\}$
+are well-defined bijections.  Given a continuous point
+$(s,t) \in [0,1]^2$, we first quantize it to a grid cell $(i,j)$
+via Equation~\eqref{eq:grid_quantization}, and then apply the
+discrete inverse $H^{-1}(i,j)$ to obtain a unique scalar index $h$.
+The non-injectivity of the continuous limiting curve is therefore
+irrelevant in practice: we never invert the continuous curve, only
+its discrete bijective approximation.
+
+The key desideratum for choosing among discrete space-filling curves
+is \textbf{locality preservation}: grid cells that are close in 2-D
+should map to indices that are close in 1-D.  Several curve constructions
+satisfy this to varying degrees~\cite{sagan1994space}.  The
+\textbf{Hilbert curve}~\cite{hilbert1891} has good locality with a
+proven worst-case bound (Equation~\ref{eq:hilbert_locality} below),
+a simple recursive structure, and the property that every pair of
+consecutive cells shares an edge, and it is the curve used by the S2
+library.
+
+
+\paragraph{The Hilbert Curve: Recursive Construction.}
+
+The Hilbert curve is defined recursively on grids whose side length
+is a power of two.  At \textbf{order 1}, it is a U-shaped path that
+visits all four cells of a $2 \times 2$ grid in the sequence:
+bottom-left $\to$ top-left $\to$ top-right $\to$ bottom-right,
+tracing a connected path that never lifts off the grid.  At
+\textbf{order 2}, the $4 \times 4$ grid is divided into four $2
+\times 2$ quadrants.  Each quadrant is filled by a rotated or
+reflected copy of the order-1 U-shape, oriented so that the exit
+point of one quadrant's path connects seamlessly to the entry point
+of the next quadrant's path.  The four sub-paths are then joined
+end-to-end into a single connected path that visits all 16 cells.
+At \textbf{order 3}, the same rule is applied recursively to an $8
+\times 8$ grid, producing a path through all 64 cells.
+Figure~\ref{fig:hilbert_construction} illustrates the first three
+orders.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.92\textwidth]{images/hilbert_construction.png}
+  \caption{Recursive construction of the Hilbert curve at orders 1,
+    2, and 3.
+    \emph{(Left)} Order 1: a U-shaped path visits all four cells of a
+    $2 \times 2$ grid.
+    \emph{(Center)} Order 2: each of the four $2\times 2$ quadrants
+    of a $4 \times 4$ grid is filled by a rotated or reflected copy
+    of the order-1 U-shape; the four sub-paths are joined
+    end-to-end into a single connected path through all 16 cells.
+    \emph{(Right)} Order 3: the same rule applied recursively to an
+    $8 \times 8$ grid, visiting all 64 cells.  Numbers show the visit
+    order of each cell, dashed lines mark the four quadrants, and the
+    first and last cells are outlined in orange.  At every order,
+    consecutively visited cells share an edge.}
+  \label{fig:hilbert_construction}
+\end{figure}
+
+\paragraph{Locality Preservation.}
+
+The defining advantage of the Hilbert curve over raster order is
+quantified by the following locality bound: for any two cells with
+1-D Hilbert indices $i$ and $j$, their Euclidean distance in the
+2-D grid satisfies
+
+\begin{equation}
+  d\!\left(H^{-1}(i),\, H^{-1}(j)\right)
+  \;\leq\; C \cdot |i - j|^{1/2}
+  \label{eq:hilbert_locality}
+\end{equation}
+
+where $d(\cdot,\cdot)$ is Euclidean distance in the 2-D grid.  The
+constant $C$ is universal: it is neither a free parameter nor a
+function of grid resolution.  Bauman~\cite{bauman2006dilation}
+proved that the square-to-linear dilation factor of the
+Peano--Hilbert curve $p : [0,1] \to [0,1]^2$ is exactly $6$, that is,
+$|p(x) - p(y)|^2 \leq 6\,|x - y|$ with the bound attained.  On a
+$2^n \times 2^n$ grid of unit cells, a Hilbert index difference of
+$k$ corresponds to a parameter difference $k / 4^n$, so the squared
+distance in the unit square is at most $6k / 4^n$; rescaling by the
+grid width $2^n$ gives $d^2 \leq 6k$ and hence $C = \sqrt{6} \approx
+2.449$, independent of $n$.  This independence matters here: the
+same bound holds at every S2 level, so the locality guarantee does
+not degrade as the tokenization is refined.  The $\frac{1}{2}$
+exponent is the crucial detail: cells whose Hilbert indices are $k$
+steps apart are at most $\sqrt{6k}$ grid steps apart in 2-D, a
+\emph{sub-linear} growth.  Raster order has no such bound: two cells
+just one step apart in the sequence (the end of one row and the start
+of the next) can be on opposite sides of the grid.  The Hilbert curve
+therefore guarantees that cells near each other in the sequence are
+near each other in space, which a row-based ordering cannot.
+
+Figure~\ref{fig:hilbert_vs_raster} contrasts the two orderings on a
+$4 \times 4$ grid directly.  Under raster order, the last cell of one
+row and the first cell of the next are sequence-adjacent but spatially
+separated by the full grid width.  Under Hilbert order,
+sequence-adjacent cells always share an edge.  The histograms below
+each grid look at the converse: for each of the 24 pairs of
+spatially adjacent cells, how far apart are their indices?  Hilbert
+order keeps more neighbors next to each other in the sequence (15 of
+the 24 pairs, against 12 for raster), but a few neighbors that straddle
+the boundary between quadrants end up far apart (up to 13 steps on
+this grid).  No ordering can keep every pair of spatial neighbors
+close in the sequence; what the Hilbert curve guarantees is the other
+direction, Equation~\eqref{eq:hilbert_locality}.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.85\textwidth]{images/hilbert_vs_raster.png}
+  \caption{Raster scan (left) vs.\ Hilbert curve (right) for a
+    $4 \times 4$ grid.  Numbers show the visit order.  In raster
+    order, the vertically adjacent cells 10 and 14 are 4 steps apart
+    in the sequence; in Hilbert order, the vertically adjacent cells 2
+    and 3 are 1 step apart.  The histograms count, over all 24 pairs
+    of spatially adjacent cells, how far apart their indices are:
+    Hilbert order puts more pairs at distance 1 (15 against 12) but has
+    a longer tail (up to 13 against 4).}
+  \label{fig:hilbert_vs_raster}
+\end{figure}
+
+\paragraph{From $(s,t)$ to a Hilbert Index.}
+
+Given a point $(s, t) \in [0,1]^2$ on a cube face and a chosen grid
+resolution $2^n \times 2^n$, the Hilbert index is computed in two
+steps.  First, the continuous coordinates are quantized to integer
+grid indices:
+\begin{equation}
+  i = \bigl\lfloor s \cdot 2^n \bigr\rfloor, \qquad
+  j = \bigl\lfloor t \cdot 2^n \bigr\rfloor,
+  \quad i, j \in \{0, 1, \ldots, 2^n - 1\}.
+  \label{eq:grid_quantization}
+\end{equation}
+Second, the integer pair $(i, j)$ is mapped to a scalar Hilbert index
+$h \in \{0, 1, \ldots, 4^n - 1\}$ by the Hilbert encoding function
+$H: \mathbb{Z}^2 \to \mathbb{Z}$, which implements the recursive
+path described above.  The result is a single integer $h$ that
+encodes the cell's position in the 1-D Hilbert sequence.  Points
+that are close in $(s,t)$ space map to Hilbert indices that are close
+in value, up to the sub-linear bound of
+Equation~\eqref{eq:hilbert_locality}.
+
+With the Hilbert curve established as the 1-D ordering of the
+$(s,t)$ grid, we can now address the question of grid resolution: how
+fine should the $2^n \times 2^n$ discretization be, and how does S2
+organize multiple resolutions into a single coherent hierarchy?  This
+is the subject of the next subsection.
+
+%--------------------------------------------------------------------
+\subsubsection{Hierarchical Subdivision}
+%--------------------------------------------------------------------
+
+Once the sphere is mapped to six unit squares in $(s, t)$ coordinates,
+each square is recursively subdivided into four quadrilateral cells,
+equal in $(s, t)$ and roughly equal in area on the sphere, ordered
+along a \textbf{Hilbert curve}~\cite{hilbert1891,s2geometry}.
+The recursion depth is called the \textbf{level}.  At level $\ell$,
+each of the six faces is divided into $4^\ell$ cells, giving a total
+cell count of
+\begin{equation}
+  N_\ell = 6 \times 4^\ell.
+  \label{eq:s2_cell_count}
+\end{equation}
+To understand the subdivision geometrically, consider a single cube
+face in $(s, t)$ coordinates.  At level 0 the face is a single cell
+occupying the full unit square $[0,1]^2$.  At level 1 it is divided
+into $4^1 = 4$ quadrilateral cells by splitting at $s = 0.5$ and
+$t = 0.5$.  At level 2 each of those four cells is split again,
+yielding $4^2 = 16$ cells per face.  The Hilbert curve determines the
+\emph{order} in which these cells are visited and numbered: rather
+than numbering them row by row (raster order), it follows a
+space-filling path that keeps nearby cells close in numbering, a
+property that is critical for efficient spatial indexing and, as
+described in Section~\ref{sec:hilbert}, for locality-preserving
+tokenization.  Table~\ref{tab:s2_levels} shows
+the total cell count and approximate cell edge length at
+representative levels.
+
+\begin{table}[htbp]
+  \centering
+  \caption{S2 cell counts and approximate edge lengths at selected levels.
+           Edge lengths are approximate square roots of the mean cell area
+           on a sphere of radius $R = 6{,}371$ km.}
+  \label{tab:s2_levels}
+  \begin{tabular}{rrl}
+    \hline
+    \textbf{Level} & \textbf{Total cells} & \textbf{Approx.\ edge length} \\
+    \hline
+     0 &                      6 & $\sim 9{,}220$ km (one cube face) \\
+     4 &                  1,536 & $\sim 576$ km                       \\
+    10 &          6,291,456     & $\sim 9$ km                         \\
+    15 &      6,442,450,944     & $\sim 280$ m                        \\
+    20 & $\sim 6.6 \times 10^{12}$ & $\sim 9$ m                      \\
+    30 & $\sim 6.9 \times 10^{18}$ & $\sim 1$ cm                     \\
+    \hline
+  \end{tabular}
+\end{table}
+
+The table reveals an important design choice: the level is a
+continuous dial that trades \textbf{spatial resolution} against
+\textbf{token count}.  At level 10, roughly 6.3 million cells cover
+the entire Earth, each cell spanning $\sim$9 km, appropriate for
+metropolitan-scale base map context.  At level 20, $6.6 \times 10^{12}$
+cells span $\sim$9 m each, the scale of a street cross-section; lane
+level needs level 21 or finer (Table~\ref{tab:s2_levels_2}).
+At level 30, $\sim$1 cm resolution is achieved, sufficient for HD map
+centimeter accuracy, but at the cost of $6.9 \times 10^{18}$ cells
+globally: far too many to process directly.
+
+\paragraph{Worked Example.}
+
+We continue tracing the Eiffel Tower point, which has adjusted
+coordinates $(s, t) \approx (0.0488,\; 0.4744)$ on face 2.  We now determine which cell it falls into at two
+representative levels.
+
+\medskip
+\noindent\textbf{Level 1.}  At level 1, each face is divided into a
+$2 \times 2$ grid of four cells by splitting at $s = 0.5$ and
+$t = 0.5$.  Since $s \approx 0.0488 < 0.5$ and
+$t \approx 0.4744 < 0.5$, the point falls in the cell with
+$(i, j) = (0, 0)$ (covering $s \in [0, 0.5] \times t \in [0, 0.5]$).
+This cell has an average edge length of $\approx 4{,}610$ km,
+confirming that level 1 is useful only for the coarsest
+continental-scale partitioning.
+
+\medskip
+\noindent\textbf{Level 4.}  At level 4, each face is divided into a
+$2^4 \times 2^4 = 16 \times 16$ grid of 256 cells, with cell
+boundaries at multiples of $1/16 = 0.0625$ in both $s$ and $t$.
+We locate the cell by computing:
+\[
+  i = \lfloor s \times 16 \rfloor = \lfloor 0.0488 \times 16 \rfloor
+    = \lfloor 0.781 \rfloor = 0, \qquad
+  j = \lfloor t \times 16 \rfloor = \lfloor 0.4744 \times 16 \rfloor
+    = \lfloor 7.591 \rfloor = 7.
+\]
+The point falls in grid cell $(i, j) = (0, 7)$ on face 2, covering
+$s \in [0,\; 1/16] \times t \in [7/16,\; 8/16]$, a cell about
+576 km across.  This matches the S2 library, which assigns the
+tower to the level-4 cell with token \texttt{47f}~\cite{s2geometry}.
+At level 10 the same arithmetic places the point in a $\sim$9 km
+cell around central Paris, and at level 15 in a $\sim$280 m cell
+around the tower itself.
+Each finer level simply repeats the $\lfloor \cdot \times 2^\ell
+\rfloor$ quantization at higher resolution, making cell lookup an
+$O(1)$ integer operation at any level.
+
+\subsection{Coordinate Quantization and Hierarchical Position Embeddings}
+\label{sec:coord_quantization}
+
+Assigning a point to an S2 cell introduces quantization error.
+A cell at level $\ell$ has characteristic edge length $\delta_\ell$;
+if a point is represented by its cell's center, the worst-case error
+along each axis is $\delta_\ell / 2$.
+For HD map applications requiring centimeter-level accuracy, we need:
+\begin{equation}
+  \frac{\delta_\ell}{2} \;\leq\; 0.05\ \text{m}
+  \quad\Rightarrow\quad \ell \geq 27
+  \label{eq:precision_requirement}
+\end{equation}
+
+Table~\ref{tab:s2_levels_2} summarizes the relationship between S2
+level, cell edge length, and the number of cells covering a
+1-km$^2$ city tile, making this trade-off concrete.
+
+\begin{table}[htbp]
+\centering
+\caption{S2 cell sizes and tile coverage at selected levels.}
+\label{tab:s2_levels_2}
+\begin{tabular}{cccc}
+\hline
+\textbf{Level} & \textbf{Avg.\ edge} & \textbf{Cells in 1\,km$^2$} & \textbf{Suitable for} \\
+\hline
+10 & $\approx$9\,km     & $\approx$0.012              & Metropolitan context   \\
+13 & $\approx$1.1\,km   & $\approx$0.8                & Pre-training tile      \\
+14 & $\approx$560\,m    & $\approx$3                  & Neighborhood context   \\
+18 & $\approx$35\,m     & $\approx$800                & Coarse cell embedding  \\
+21 & $\approx$4.4\,m    & $\approx$5\,$\times 10^4$   & Lane-level awareness   \\
+25 & $\approx$0.27\,m   & $\approx$1.3\,$\times 10^7$ & Sub-meter features     \\
+27 & $\approx$0.07\,m   & $\approx$2.1\,$\times 10^8$ & Centimeter precision   \\
+\hline
+\end{tabular}
+\end{table}
+
+Processing the entire model input at level~27 is computationally
+infeasible: a 1-km$^2$ city tile contains $\approx 2 \times 10^8$
+level-27 cells, each requiring its own attention computation.
+The resolution hierarchy therefore uses a
+\textbf{hierarchical token design}: each token encodes a coarse cell
+(for global context and efficient attention) plus a fine sub-cell
+offset (for centimeter precision):
+\begin{equation}
+  \mathbf{x}_{\text{token}} =
+    \bigl(
+      \underbrace{c_\ell}_{\text{S2 cell ID at level}\ \ell},\;
+      \underbrace{\boldsymbol{\delta}}_{\text{ENU offset within cell}
+        \in \mathbb{R}^3}
+    \bigr)
+  \label{eq:token_design}
+\end{equation}
+
+\paragraph{Choosing the cell level $\ell$.}
+The level $\ell$ used for the cell ID $c_\ell$ is a design
+hyperparameter, not a fixed constant.
+It must balance two competing pressures.
+If $\ell$ is \emph{too coarse}, many geometrically distant points
+share the same cell ID, the lookup embedding
+$\mathbf{E}_{\text{cell}}(c_\ell)$ carries little discriminative
+geographic information, and the ENU offset $\boldsymbol{\delta}$
+must span large distances.
+If $\ell$ is \emph{too fine}, the number of distinct cell IDs
+grows as $4^\ell$, making the embedding lookup table
+$\mathbf{E}_{\text{cell}} \in \mathbb{R}^{|\mathcal{C}| \times h}$
+very large and sparse, and the attention computation over all
+cells computationally intractable.
+In practice, different components of the system may operate at
+different levels simultaneously (for example, level~18
+($\approx$35\,m) for the coarse cell embedding providing
+neighbourhood context, level~21 ($\approx$4.4\,m) for
+lane-level context, and a
+continuous ENU offset for sub-cell centimeter precision), much as a
+postal address nests country, city, street, and building number as
+levels of increasing specificity.
+Because the point lies inside its cell, the offset from the cell
+center is bounded by the cell's size:
+\begin{equation}
+  \|\boldsymbol{\delta}\|_\infty \;\lesssim\; \frac{\delta_\ell}{2}
+  \label{eq:containment}
+\end{equation}
+The bound is approximate because S2 cells at one level vary in size
+by up to a factor of about 2 in area and are not aligned with the
+east and north axes, so a point near a corner of a large cell can
+exceed half the \emph{average} edge length slightly.
+
+\paragraph{Worked example.}
+Consider a waypoint on a lane boundary near the
+Arc de Triomphe in Paris at geodetic coordinates
+$(48.8738^\circ\,\text{N},\ 2.2950^\circ\,\text{E},\ 67.4\ \text{m})$.
+We tokenize it at level $\ell = 21$ (edge $\approx 4.4$\,m,
+suitable for lane-level context).
+
+\begin{enumerate}
+
+  \item \textbf{Cell assignment.}
+  Mapping the latitude and longitude to the unit sphere
+  (Equation~\ref{eq:ecef_to_sphere}) and applying the S2 face
+  projection yields the level-21 cell ID \texttt{0x47e66fec74740000}
+  (a 64-bit S2 cell ID).
+  The centre of this cell is at
+  $(48.8738^\circ\,\text{N},\ 2.2950^\circ\,\text{E},\ 67.3\ \text{m})$.
+
+  \item \textbf{ENU offset computation.}
+  The displacement from the cell centre to the waypoint, expressed
+  in the local East-North-Up frame, is:
+  \[
+    \boldsymbol{\delta}
+    = \begin{pmatrix} \delta_E \\ \delta_N \\ \delta_U \end{pmatrix}
+    = \begin{pmatrix} +0.35 \\ +0.06 \\ +0.10 \end{pmatrix} \text{m}.
+  \]
+  This lies well within the cell, whose corners are about 1.7\,m east
+  or west and 2.2\,m north or south of its center, satisfying
+  Equation~\eqref{eq:containment}.
+  Because $\boldsymbol{\delta}$ is retained as a continuous
+  real-valued vector rather than being quantized, the waypoint's
+  position is represented exactly; the bound of
+  Equation~\eqref{eq:precision_requirement} constrains only encodings
+  that rely on the cell ID alone, which is precisely why the
+  hierarchical scheme pairs a coarse cell with a continuous offset.
+
+  \item \textbf{Positional embedding.}
+  With embedding dimension $h = 256$, the cell ID \texttt{0x47e66fec74740000}
+  is looked up in the learned table
+  $\mathbf{E}_{\text{cell}} \in \mathbb{R}^{|\mathcal{C}| \times 256}$,
+  yielding a 256-dimensional coarse embedding.
+  The offset $\boldsymbol{\delta} \in \mathbb{R}^3$ is projected by
+  $\mathbf{W}_\delta \in \mathbb{R}^{256 \times 3}$ to a
+  256-dimensional fine embedding.
+  Their sum forms the token's positional embedding:
+  \begin{equation}
+    \text{pos\_emb}(\mathbf{x}_{\text{token}})
+    =
+    \underbrace{%
+      \mathbf{E}_{\text{cell}}(\texttt{0x47e66fec74740000})
+    }_{\text{encodes ``lane block near Arc de Triomphe''}}
+    +\;
+    \underbrace{%
+      \mathbf{W}_{\delta}\,
+      (+0.35,\; {+0.06},\; {+0.10})^{\!\top}
+    }_{\text{encodes sub-cell geometry}}
+    \label{eq:pos_emb}
+  \end{equation}
+
+\end{enumerate}
+
+The cell ID $c_\ell$ is mapped to a learned embedding
+$\mathbf{E}_{\text{cell}}(c_\ell) \in \mathbb{R}^h$ via a lookup
+table, analogous to token embeddings in a language
+model~\cite{vaswani2017attention}.
+The ENU offset $\boldsymbol{\delta}$ is projected to dimension $h$
+via the linear layer $\mathbf{W}_{\delta} \in \mathbb{R}^{h \times 3}$.
+The two components encode complementary aspects of geographic location:
+the cell embedding captures coarse geographic identity
+(``this token belongs to a particular 4-metre cell at the Arc de
+Triomphe''), while the offset embedding captures precise sub-cell
+geometry (``within that cell, this waypoint is 35\,cm east and
+6\,cm north of the cell centre, and 10\,cm above it'').
+This hierarchical position embedding is subsequently added to the
+patch or pillar feature embedding, exactly as a position embedding
+is added to a patch projection in the Vision
+Transformer~\cite{dosovitskiy2021vit}, so that each token
+carries both \emph{what} is at a location and \emph{where} that
+location is on the Earth's surface.
+Together the two position embedding components span about nine orders
+of magnitude in spatial scale, from global S2 face assignment down to
+centimeter-level waypoint precision, within a single fixed-length
+embedding vector.
+ 
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{images/s2_tokenization.png}
+  \caption{S2 hierarchical tokenization, computed with the S2 library
+    for the Arc de Triomphe worked example.
+    \emph{(Left)} Cube face~2 cut into its four level-1 cells (thick
+    lines) and sixteen level-2 cells, each labeled with its S2 token.
+    The blue path is the Hilbert order in which the cell IDs are
+    numbered.  Paris lies in the shaded level-2 cell \texttt{47}.
+    \emph{(Center)} The level-21 cell \texttt{47e66fec7474} that
+    contains the waypoint, with its eight neighbors, drawn in local
+    east and north metres.  All nine share the token prefix
+    \texttt{47e66fec}; the cells are not aligned with the east and
+    north axes.
+    \emph{(Right)} Inside that cell, the waypoint's position is kept as
+    a continuous ENU offset $\boldsymbol{\delta}$ from the cell
+    center rather than as a finer cell ID.}
+  \label{fig:s2_hierarchy}
+\end{figure}
+ 
+% ------------------------------------------------------------------
+\section{Satellite Image and Point Cloud Tokenization}
+\label{sec:tokenization}
+% ------------------------------------------------------------------
+
+The georeferencing pipeline of Section~\ref{sec:sensor_georef}
+deposits two streams of sensor data into a common ECEF coordinate
+space: georeferenced satellite image pixels anchored to the WGS~84
+ellipsoid via orthorectification, and georeferenced LiDAR returns
+placed on the spheroid via direct georeferencing.  Both streams must
+now be converted into discrete token sequences that a Transformer can
+process.  This section derives the tokenization procedure for each
+modality in turn and shows that both pipelines produce tokens in the
+same S2-based positional embedding space, which is the geometric
+foundation that makes cross-modal fusion possible.
+
+\paragraph{Pre-training Tiles and the Shared Geographic Region.}
+
+Before describing each modality's tokenization in detail, we
+establish what a \textbf{pre-training tile} is.  A tile is a fixed
+geographic region on the Earth's surface, defined by an S2 cell at a
+chosen coarse level.  At level 13, an S2 cell has an average edge
+length of about 1.1 km (Table~\ref{tab:s2_levels_2}) and an average
+area of about $1.3\ \text{km}^2$.  This is the natural unit
+of pre-training data: for each tile, the model receives one satellite
+image crop and one LiDAR point cloud crop, both covering the same
+geographic footprint.
+
+In practice the sensor crops are taken over a \textbf{region of
+interest} (ROI) of fixed metric extent, aligned to and centred on the
+tile's S2 cell, rather than over the cell boundary itself.  S2 cell
+edge lengths vary by roughly a factor of two within a level, so a
+fixed-extent ROI keeps patch and pillar grid dimensions constant
+across tiles, which in turn keeps the image token count fixed as
+required for batching.  We use $1200 \times 1200$\,m throughout.
+That is large enough for the Paris cell used below, which is about
+880\,m wide and 1,140\,m tall; a tile built on one of the largest
+level-13 cells, whose edges reach about 1.3\,km, would need a larger
+ROI.  Where the patch or pillar
+footprint does not divide the ROI exactly, the grid is taken as the
+smallest whole number of patches covering it and therefore extends
+slightly beyond: at Sentinel-2 resolution a $p=16$ patch spans
+$160$\,m, so the $1200$\,m ROI yields an $8 \times 8$ grid spanning
+$1280$\,m.  The modality grids need not share an extent, since
+alignment between them is established by geodetic position
+(Section~\ref{sec:fusion}) rather than by grid index.
+
+As a concrete example, consider a level-13 S2 tile centered on the
+7th arrondissement of Paris, the neighborhood containing the Eiffel
+Tower.  Its ROI covers a $1.2 \times 1.2$ km square in the
+local ENU plane.  The same tile is queried independently in the
+satellite image archive and in the LiDAR archive, producing two
+sensor crops of the same physical region.  Both crops are expressed
+in the local ENU frame with its origin on the ground at the tile
+center, so their $(e, n)$ coordinates are directly comparable.  However, the
+two crops are \emph{not} defined on the same grid: the satellite image
+has a native pixel resolution determined by the sensor (10 m/pixel
+for the finest Sentinel-2 bands), while the LiDAR pillar grid has a much finer
+resolution determined by the desired spatial precision (0.16--0.2 m
+per pillar).  The two grids are independent; what they share is the
+same geographic footprint and the same S2-based positional embedding
+space.  Table~\ref{tab:tile_example} summarizes the token counts for
+our Paris tile example under each modality.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Token counts for the $1.2 \times 1.2$ km ROI of a
+    level-13 S2 pre-training tile under satellite image and LiDAR
+    pillar tokenization.  Image token count is fixed by tile size and
+    patch size; LiDAR token count varies by scene density and counts
+    only occupied pillars.  The LiDAR counts are illustrative: they
+    depend on how many scans cover the tile.  They show the scale of
+    the problem; Chapter~\ref{ch:gfm_training} sizes real training
+    examples (Sections~\ref{sec:regime_a} and~\ref{sec:regime_b}).}
+  \label{tab:tile_example}
+  \begin{tabular}{lllll}
+    \hline
+    \textbf{Modality} & \textbf{Resolution} & \textbf{Patch/Pillar size}
+      & \textbf{Grid size} & \textbf{Tokens} \\
+    \hline
+    Sentinel-2 image  & 10 m/pixel  & $p=16$ px ($160$ m) & $8 \times 8$
+      & 64 (fixed) \\
+    High-res image    & 0.5 m/pixel & $p=16$ px ($8$ m)   & $150 \times 150$
+      & 22,500 (fixed) \\
+    LiDAR (urban)     & n/a         & $0.2$ m pillar      & $6000 \times 6000$
+      & $\sim$180,000 (occupied only) \\
+    LiDAR (rural)     & n/a         & $0.2$ m pillar      & $6000 \times 6000$
+      & $\sim$12,000 (occupied only) \\
+    \hline
+  \end{tabular}
+\end{table}
+
+The table reveals two important points.  First, the image token
+sequence length is \textbf{fixed} for a given sensor resolution and
+patch size: every patch exists and produces a token regardless of
+content, because every pixel has a value.  Second, the LiDAR token
+sequence length is \textbf{variable}: it depends on scene density,
+because only occupied pillars (those containing at least one LiDAR
+return) produce a token.  Empty pillars are absent from the
+sequence entirely; there is no zero-embedding or ``hole token'' for
+regions where no LiDAR return was recorded.  This sparsity is a
+feature: the LiDAR token sequence is naturally compact, containing
+only tokens for regions where actual geometry was measured.  In
+practice, a maximum occupied pillar count per tile is set as an
+architecture hyperparameter, and dense urban scenes are truncated
+while sparse rural scenes are padded with a learned padding token to
+enable fixed-size batching.
+
+% ------------------------------------------------------------------
+\subsection{Satellite Image Tokenization}
+\label{sec:img_tokenization}
+% ------------------------------------------------------------------
+
+\paragraph{What a Georeferenced Image Patch Is.}
+
+After orthorectification (Section~\ref{sec:sensor_georef}), every
+pixel $(u, v)$ in a satellite image has an associated geodetic
+coordinate $(\phi, \lambda, h)$ and a corresponding ECEF position.
+For local processing, the image is expressed in the local ENU frame
+by rotating each pixel's ECEF position via
+Equation~\eqref{eq:enu_transform}, placing the image on the ground
+plane spanned by the $(e, n)$ axes.  The result is a
+\textbf{georeferenced image}: a regular grid of pixel intensity
+values in which every grid position has a known physical location on
+the ground.  Equal steps in $(e, n)$ correspond to equal physical
+distances, with the step size set by the sensor's native
+resolution: 10 m/pixel for the finest Sentinel-2
+bands~\cite{drusch2012sentinel}, 15--30 m/pixel for Landsat~\cite{wulder2022landsat}, and as fine as
+0.3 m/pixel for high-resolution commercial imagery.  Different
+sensors therefore produce different numbers of pixels for the same
+tile footprint, but the physical area covered is identical.
+
+\paragraph{Patch Division and Feature Projection.}
+
+To tokenize the georeferenced image, we divide it into a regular grid
+of non-overlapping $p \times p$ pixel patches, where $p$ is a
+hyperparameter (typically $p = 16$ pixels).  Each patch covers a
+fixed physical footprint: for 10 m resolution imagery and $p = 16$,
+each patch spans $160 \times 160$ m; for 0.5 m resolution imagery and
+$p = 16$, each patch spans $8 \times 8$ m.  The pixel intensities
+within patch $(i, j)$, a tensor of shape $p \times p \times C$
+where $C$ is the number of spectral channels, are flattened and projected to the model's hidden
+dimension $h$ by a learned linear layer
+$\mathbf{W}_{\text{img}} \in \mathbb{R}^{h \times p^2 C}$.
+Sentinel-2, for example, has $C = 13$ bands, but only four of them
+are measured at 10\,m; its six 20\,m bands and three 60\,m bands
+must be resampled to the 10\,m grid before they can share a
+patch~\cite{drusch2012sentinel}:
+
+\begin{equation}
+  \mathbf{f}^{\text{img}}_{ij} =
+    \mathbf{W}_{\text{img}}\,
+    \mathrm{flatten}\!\left(\mathcal{I}_{ij}\right)
+    \in \mathbb{R}^h
+  \label{eq:img_patch_proj}
+\end{equation}
+
+where $\mathcal{I}_{ij} \in \mathbb{R}^{p \times p \times C}$ is the
+patch's pixel tensor.  Because the patch size in pixels is fixed at
+$p \times p$ regardless of the sensor's native resolution, the
+projection matrix $\mathbf{W}_{\text{img}}$ has a fixed shape and
+the model can be trained on imagery from multiple sensors
+simultaneously.
+
+\paragraph{S2-Based Positional Embedding.}
+
+Each patch center $(c_e, c_n)$ in the ENU plane is converted back to
+a geodetic coordinate via the inverse of
+Equation~\eqref{eq:enu_transform}, mapped to the unit sphere with
+Equation~\eqref{eq:ecef_to_sphere}, and assigned to an S2 cell at the
+operating level $\ell$.  The hierarchical positional embedding
+(Equation~\ref{eq:pos_emb}) is then added to the projected patch
+feature:
+
+\begin{equation}
+  \mathbf{t}^{\text{img}}_{ij} =
+    \mathbf{f}^{\text{img}}_{ij}
+    + \text{pos\_emb}\!\left(\mathbf{x}_{\text{token}}(i,j)\right)
+  \label{eq:img_token}
+\end{equation}
+
+The result is an image patch token $\mathbf{t}^{\text{img}}_{ij}
+\in \mathbb{R}^h$ encoding both the spectral content of the patch and
+its precise geographic location on the spheroid.
+
+\paragraph{Connection to Raw Data and Pre-training.}
+
+During pre-training, a level-13 S2 tile is selected by its cell ID,
+the corresponding GeoTIFF is retrieved from the archive
+(Section~\ref{sec:sensor_georef}), its pixels are rotated to the
+local ENU frame, and the $p \times p$ patch grid is computed.  Each
+patch is projected and embedded via
+Equations~\eqref{eq:img_patch_proj} and \eqref{eq:img_token},
+producing the image token sequence $\{\mathbf{t}^{\text{img}}_{ij}\}$
+of fixed length $\lceil W/p \rceil \times \lceil H/p \rceil$,
+where $W$ and $H$ are the ROI width and height in pixels.  For
+Sentinel-2, $W = H = 1200/10 = 120$ pixels and
+$\lceil 120/16 \rceil = 8$, giving the $8 \times 8$ grid of
+Table~\ref{tab:tile_example}.
+
+% ------------------------------------------------------------------
+\subsection{LiDAR Point Cloud Tokenization}
+\label{sec:pillars}
+% ------------------------------------------------------------------
+
+\paragraph{What an Unstructured Point Cloud Is.}
+
+After direct georeferencing (Section~\ref{sec:sensor_georef}), a
+LiDAR scan is a set of ECEF points $P = \{\mathbf{p}_i\}$, each carrying a 3D position and a
+reflected intensity.  For local processing, the points are rotated
+into the tile's ENU frame via Equation~\eqref{eq:enu_transform},
+so that the $e$ (East) and $n$ (North) axes span the local horizontal
+plane and the $u$ (Up) axis points along the ellipsoid normal at the
+tile origin.
+
+Unlike a satellite image, a point cloud has \textbf{no fixed spatial
+structure}.  The number of points varies with scene content and sensor
+range; points are not arranged in a regular grid; and density falls
+off with distance from the sensor.  A typical 64-beam rotating LiDAR
+produces about 100,000 points per scan at 10 Hz~\cite{geiger2012kitti},
+but the spatial distribution of those points is highly non-uniform:
+a parked car 5 m away may return thousands of points while the same
+car at 50 m returns only dozens.  This non-uniform, unstructured
+nature means patch-based tokenization cannot be applied directly.
+
+\paragraph{Pillar Tokenization.}
+
+For autonomous driving on a roughly flat road surface, the standard
+solution is \textbf{pillar tokenization}, introduced in the
+PointPillars architecture~\cite{lang2019pointpillars}.  We define a
+regular Cartesian grid over the local ENU horizontal $(e, n)$ plane,
+with cell size $(\Delta e, \Delta n)$, typically $0.16$--$0.2$ m
+per cell, covering the tile's fixed region of interest,
+$[-600\text{m},\, +600\text{m}]$ in both $e$ and $n$.  Each grid
+cell $(i, j)$ defines a vertical \textbf{pillar}: an infinite column
+extending in the $u$ (Up) direction above the horizontal cell.  All
+LiDAR points whose $(e, n)$ coordinates fall within cell $(i, j)$
+are assigned to that pillar, regardless of their $u$ coordinate.
+
+Let $\mathcal{P}_{ij}$ denote the set of points assigned to pillar
+$(i, j)$.  Each point $\mathbf{p} = (p_e, p_n, p_u, I) \in
+\mathcal{P}_{ij}$ is augmented with its offset from the within-pillar
+centroid $(\bar{p}_e, \bar{p}_n, \bar{p}_u)$ and its horizontal offset
+from the pillar center $(c_e, c_n)$ in the ENU grid.  The centroid is
+the arithmetic mean of the coordinates of the points assigned to that
+pillar:
+\begin{equation}
+  \bar{p}_e = \frac{1}{|\mathcal{P}_{ij}|}
+    \sum_{\mathbf{p} \in \mathcal{P}_{ij}} p_e,
+  \quad
+  \bar{p}_n = \frac{1}{|\mathcal{P}_{ij}|}
+    \sum_{\mathbf{p} \in \mathcal{P}_{ij}} p_n,
+  \quad
+  \bar{p}_u = \frac{1}{|\mathcal{P}_{ij}|}
+    \sum_{\mathbf{p} \in \mathcal{P}_{ij}} p_u
+  \label{eq:pillar_centroid}
+\end{equation}
+Unlike the pillar center $(c_e, c_n)$, which is fixed by the grid
+index $(i,j)$, the centroid is data-dependent: it coincides with the
+center for a uniformly populated pillar and shifts toward the
+occupied side for a pillar clipped by a building edge or an occlusion
+boundary.  A small shared MLP followed by
+element-wise max pooling (the PointNet~\cite{qi2017pointnet}
+aggregation principle) maps all points in the pillar to a
+fixed-dimensional feature vector:
+
+\begin{equation}
+  \mathbf{f}_{ij} = \max_{\mathbf{p} \in \mathcal{P}_{ij}}
+    \mathrm{MLP}_\theta
+    \!\left(
+      \bigl[p_e - \bar{p}_e,\; p_n - \bar{p}_n,\; p_u - \bar{p}_u,\;
+      p_u,\; I,\; p_e - c_e,\; p_n - c_n\bigr]
+    \right)
+  \label{eq:pillar}
+\end{equation}
+
+The first three components encode the point's offset from the pillar
+centroid in all three ENU axes (local within-pillar structure);
+$p_u$ encodes absolute height, measured from the horizontal plane
+through the tile origin; $I$ is
+reflected intensity; and the final two components encode the point's
+horizontal offset from the pillar center in the ENU grid (global
+scene context).  The element-wise max retains the most salient
+feature at each output dimension across all returns in the pillar,
+encoding the full vertical distribution of returns without explicit
+pooling over $u$.
+
+This seven-dimensional encoding follows the decorated-point
+formulation of PointPillars~\cite{lang2019pointpillars} with one
+omission: we do not retain the absolute horizontal coordinates
+$(p_e, p_n)$, because absolute horizontal position is supplied to the
+model by the S2 positional embedding of
+Equation~\eqref{eq:lidar_token} rather than by the pillar feature.
+The absolute height $p_u$ is retained, since the pillar center
+$(c_e, c_n)$ is purely horizontal and the positional embedding
+therefore carries no elevation.  For a pillar containing a single
+return the three centroid offsets vanish identically; this is the
+expected behaviour for a pillar with no internal structure to
+describe.
+
+\paragraph{S2-Based Positional Embedding.}
+
+Each occupied pillar center $(c_e, c_n)$ is converted back to a
+geodetic coordinate via the inverse of
+Equation~\eqref{eq:enu_transform}, mapped to the unit sphere with
+Equation~\eqref{eq:ecef_to_sphere}, and assigned to an S2 cell.  The
+pillar feature is then projected to the model's hidden dimension and
+combined with the hierarchical positional embedding:
+
+\begin{equation}
+  \mathbf{t}^{\text{lid}}_{ij} =
+    \mathbf{W}_{\text{proj}}\,\mathbf{f}_{ij}
+    + \text{pos\_emb}\!\left(\mathbf{x}_{\text{token}}(i,j)\right)
+  \label{eq:lidar_token}
+\end{equation}
+
+where $\mathbf{W}_{\text{proj}} \in \mathbb{R}^{h \times d}$, $d$ is
+the output dimension of the pillar MLP, and
+$\text{pos\_emb}(\cdot)$ is from Equation~\eqref{eq:pos_emb}.
+
+\paragraph{Connection to Raw Data and Pre-training.}
+
+During pre-training, the same level-13 S2 tile selected for the
+satellite image crop is also queried in the LiDAR archive.  The
+corresponding LAS/LAZ file~\cite{asprs2019las} is loaded, its points
+are rotated from ECEF to the local ENU frame, the pillar grid is
+computed, and each occupied pillar is aggregated and embedded via
+Equations~\eqref{eq:pillar} and \eqref{eq:lidar_token}.  Only
+occupied pillars produce tokens; empty pillars are absent from the
+sequence.  The resulting LiDAR token sequence
+$\{\mathbf{t}^{\text{lid}}_{ij}\}$ has variable length depending on
+scene density, and is padded or truncated to a fixed maximum length
+for batching.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{images/lidar_pillar_tokenization.png}
+  \caption{LiDAR pillar tokenization on a schematic street scene.
+    \emph{(Left)} Points in the tile's ENU frame seen from above;
+    color is height $u$.  There are no returns behind the building
+    wall or in the shadow of the parked car.
+    \emph{(Center)} The pillar grid.  Shaded pillars contain at least
+    one point; the rest are empty.  Pillars are drawn 1\,m wide for
+    legibility; the text uses 0.2\,m.
+    \emph{(Right)} The points of each occupied pillar are aggregated
+    by a shared MLP and an element-wise max
+    (Equation~\ref{eq:pillar}), projected, and given the S2
+    positional embedding (Equation~\ref{eq:lidar_token}).  Empty
+    pillars produce no token, and the sequence is padded to a fixed
+    maximum length for batching.}
+  \label{fig:lidar_tokenization}
+\end{figure}
+
+% ------------------------------------------------------------------
+\paragraph{Closing: A Shared Token Space and the Need for Alignment.}
+% ------------------------------------------------------------------
+
+Both tokenization pipelines produce tokens of the same hidden
+dimension $h$, each carrying an S2-based positional embedding
+computed from the same geodetic coordinate pipeline.  An image patch
+and a LiDAR pillar at the same place therefore receive similar
+positional embeddings: at a coarse enough level they share a cell ID,
+and their offsets $\boldsymbol{\delta}$ differ by at most the size of
+the patch.  This gives the two token sequences \textbf{approximate
+geographic alignment}: the model can learn that tokens with nearby
+positions describe related ground.
+
+Approximate alignment is a soft signal.  Attention would still score
+every image token against every LiDAR token, and a single Sentinel-2
+patch ($160 \times 160$\,m) covers 640,000 pillar cells of
+$0.2 \times 0.2$\,m.  Fusion therefore adds a hard rule: an image
+token may attend only to the LiDAR tokens that lie on the same piece
+of ground.  For the overhead tiles of this section, that rule is a
+direct test in the shared $(e, n)$ plane.  For images taken by a
+camera on the mapping vehicle, it needs the camera's projective
+geometry.  The next section develops both and the cross-attention
+masking mechanism they enable.
+
+ 
+% ------------------------------------------------------------------
+\section{Multi-modal Fusion: Vision and LiDAR in a Shared Space}
+% ------------------------------------------------------------------
+
+We now have two streams of tokens: image patch tokens
+$\{\mathbf{t}^{\text{img}}_k\}$ and LiDAR pillar tokens
+$\{\mathbf{t}^{\text{lid}}_k\}$, both indexed over the same S2
+spatial domain.  They encode complementary properties of the same
+physical scene.  The fusion challenge is to build a shared
+representation that combines semantic texture from imagery with
+geometric precision from LiDAR.  Before we can fuse, we must decide
+which image tokens and which LiDAR tokens describe the same piece of
+the scene.  We call the set of such image--LiDAR token pairs the
+\textbf{geometric correspondence map} $\mathcal{C}$.  How
+$\mathcal{C}$ is computed depends on where the image comes from.
+
+\subsection{Footprint Overlap: Aligning Overhead Patches and Pillars}
+\label{sec:footprint}
+
+For the overhead tiles of Section~\ref{sec:tokenization}, the
+correspondence follows directly from position.  Orthorectification
+has already placed every image pixel on the tile's $(e, n)$ plane,
+and the pillar grid is defined on the same plane.  Each image patch
+therefore covers a known square of ground, its \textbf{footprint}
+$F_i$, and each pillar $j$ has a known center $(c^{(j)}_e,
+c^{(j)}_n)$.  Image patch $i$ and pillar $j$ are aligned when the
+pillar center lies inside the patch footprint:
+\begin{equation}
+  (i, j) \in \mathcal{C}
+  \iff
+  \bigl(c^{(j)}_e,\, c^{(j)}_n\bigr) \in F_i .
+  \label{eq:footprint_rule}
+\end{equation}
+The footprints tile the plane without overlap, so every pillar is
+aligned with exactly one image patch.
+
+When the patch size is a whole multiple of the pillar size, the test
+is integer division of grid indices.  In the high-resolution tile of
+Table~\ref{tab:tile_example}, a patch is 8\,m and a pillar 0.2\,m, so
+each patch covers a $40 \times 40$ block of pillars, and pillar
+$(a, b)$ belongs to patch $(\lfloor a/40 \rfloor, \lfloor b/40
+\rfloor)$.  For example, the pillar centered at $(e, n) = (12.5,
+3.1)$\,m in the ROI $[-600, 600]$\,m has grid indices
+$(a, b) = (\lfloor 612.5/0.2 \rfloor, \lfloor 603.1/0.2 \rfloor) =
+(3062, 3015)$, so it belongs to patch $(76, 75)$, whose footprint
+spans $8 \le e < 16$\,m and $0 \le n < 8$\,m.  No camera model is
+involved: the test uses the same ENU positions from which the S2
+positional embeddings are computed.
+
+The rule is only as good as the registration between the two streams.
+Without ground control, even a high-resolution commercial satellite
+image is geolocated to about 3\,m (90\% circular error for
+WorldView-3~\cite{eoportal2026worldview3}).  That is small against a
+160\,m Sentinel-2 patch, but not against an 8\,m patch, and far
+larger than a 0.2\,m pillar.  Where alignment must hold at that
+scale, the image is first co-registered to the LiDAR, as satellite-aided
+HD mapping methods do~\cite{gao2024complementing};
+Chapter~\ref{ch:gfm_training} returns to this.
+
+\subsection{Projective Geometry: Aligning Vehicle-Camera Pixels and Points}
+\label{sec:projection}
+
+Images from a camera mounted on the mapping vehicle are different.
+Their pixels do not lie on the ground plane: each pixel is a ray from
+the camera, and a LiDAR point lands on a pixel only after it is
+projected through the camera model.  A LiDAR return at 3D position
+$\mathbf{p}_{\text{lid}} = [x, y, z]^T$ in the sensor's own
+coordinate frame carries no information about where it appears in
+the camera image.  Bridging the two uses the camera model of
+Section~\ref{sec:camera_model}, with the LiDAR frame in the role of the
+world frame.  The \textbf{extrinsic matrix} $[\mathbf{R} \mid \mathbf{t}]$ is a
+rigid-body transformation consisting of a rotation $\mathbf{R} \in SO(3)$ and a translation
+$\mathbf{t} \in \mathbb{R}^3$ that expresses the LiDAR frame's
+origin and orientation relative to the camera frame.  Applying the
+extrinsic transform first moves the LiDAR point into the camera
+coordinate frame:
+
+\begin{equation}
+  \mathbf{p}_{\text{cam}} = \mathbf{R}\,\mathbf{p}_{\text{lid}} + \mathbf{t},
+  \label{eq:extrinsic}
+\end{equation}
+
+after which the intrinsic matrix $\mathbf{K}$, whose four parameters
+$(f_x, f_y, c_x, c_y)$ were introduced in
+Figure~\ref{fig:pinhole_camera}, projects the camera-frame point
+onto the image plane via the full perspective projection:
+
+\begin{equation}
+  s\begin{bmatrix}u \\ v \\ 1\end{bmatrix}
+  = \mathbf{K}\bigl(\mathbf{R}\,\mathbf{p}_{\text{lid}} + \mathbf{t}\bigr)
+  = \mathbf{K}\,[\mathbf{R} \mid \mathbf{t}]
+    \begin{bmatrix}\mathbf{p}_{\text{lid}} \\ 1\end{bmatrix}
+  \label{eq:projection}
+\end{equation}
+
+where $s > 0$ is the depth of the point along the camera's optical
+axis.  The last form appends a 1 to $\mathbf{p}_{\text{lid}}$
+(homogeneous coordinates), so that the $3 \times 4$ matrix
+$[\mathbf{R} \mid \mathbf{t}]$ can multiply the resulting
+$4 \times 1$ vector.  The division of labour between the two matrices
+is precise: $[\mathbf{R} \mid \mathbf{t}]$ performs a
+\textbf{3D-to-3D} rigid-body frame change, moving the point from
+sensor coordinates into camera coordinates without any loss of depth
+information; $\mathbf{K}$ then performs the \textbf{3D-to-2D}
+perspective projection, collapsing depth into the scalar $s$ and
+mapping the camera-frame ray onto the pixel grid.  A point with
+$s \le 0$ lies behind the camera and has no pixel.
+
+Both matrices are measured by calibration before the sensors are
+used.  The intrinsic matrix is usually estimated by imaging a planar
+checkerboard in several poses~\cite{zhang2000flexible}.  The
+extrinsic matrix is estimated by observing a target that both sensors
+can see, such as a checkerboard or a set of retro-reflective spheres,
+and solving for the $(\mathbf{R}, \mathbf{t})$ that best aligns the
+two observations.  The results are stored with the sensor metadata
+and checked again whenever a sensor is moved or serviced.
+
+\paragraph{Worked Example: Projecting a LiDAR Return onto the Camera Image.}
+
+We illustrate Equation~\eqref{eq:projection} using a concrete LiDAR
+return from the Eiffel Tower scene.  Suppose the mapping vehicle is
+parked at the base of the tower, whose ENU coordinates were computed
+in Section~\ref{sec:enu}, and faces East.  The LiDAR frame is
+aligned with ENU at the vehicle: $x$ points East (forward), $y$
+North (to the vehicle's left), and $z$ Up, with the origin at the
+sensor, 1.8\,m above the road.  The sensor detects a point on a lamp
+post 12.4\,m East, 3.1\,m North, and 0.8\,m above the sensor:
+\[
+  \mathbf{p}_{\text{lid}} = (12.4,\; 3.1,\; 0.8)^T\ \text{m}.
+\]
+
+The vehicle carries a forward-facing camera mounted 0.3\,m ahead of
+the LiDAR, 0.1\,m to its right, and 0.4\,m higher.  In the LiDAR
+frame the camera center is therefore at
+$\mathbf{c} = (0.3,\; -0.1,\; 0.4)^T$\,m (right is South, the
+$-y$ direction).  The camera uses the standard camera convention:
+$x_{\text{cam}}$ points right, $y_{\text{cam}}$ down, and
+$z_{\text{cam}}$ forward along the optical axis.  For a vehicle
+facing East this means $x_{\text{cam}} = -y$, $y_{\text{cam}} = -z$
+and $z_{\text{cam}} = x$, so the rotation is not the identity:
+\[
+  \mathbf{R} =
+  \begin{bmatrix}
+    0 & -1 &  0 \\
+    0 &  0 & -1 \\
+    1 &  0 &  0
+  \end{bmatrix},
+  \qquad
+  \mathbf{t} = -\mathbf{R}\,\mathbf{c}
+  = (-0.1,\; 0.4,\; -0.3)^T\ \text{m}.
+\]
+The translation is $-\mathbf{R}\,\mathbf{c}$ because
+Equation~\eqref{eq:extrinsic} must send the camera center itself to
+the camera-frame origin.  The camera's intrinsic matrix is:
+\[
+  \mathbf{K} =
+  \begin{bmatrix}
+    1{,}200 & 0       & 960 \\
+    0       & 1{,}200 & 540 \\
+    0       & 0       & 1
+  \end{bmatrix}\ \text{(pixels)},
+\]
+corresponding to a $1920 \times 1080$ pixel sensor with equal
+horizontal and vertical focal lengths of $f_x = f_y = 1{,}200$\,px
+and principal point at the image center $(c_x, c_y) = (960, 540)$.
+
+\medskip
+\noindent\textbf{Step 1: Apply the extrinsic transform
+(Equation~\ref{eq:extrinsic}).}
+
+\[
+  \mathbf{p}_{\text{cam}}
+  = \mathbf{R}\,\mathbf{p}_{\text{lid}} + \mathbf{t}
+  = \begin{pmatrix}-3.1\\-0.8\\12.4\end{pmatrix}
+  + \begin{pmatrix}-0.1\\0.4\\-0.3\end{pmatrix}
+  = \begin{pmatrix}-3.2\\-0.4\\12.1\end{pmatrix}\ \text{m}.
+\]
+The lamp post point is now expressed in the camera's coordinate
+frame: 12.1\,m ahead of the camera along its optical axis
+($z_{\text{cam}} = 12.1$\,m), 3.2\,m to the left
+($x_{\text{cam}} = -3.2$\,m, because North is to the left of a
+vehicle facing East), and 0.4\,m above the camera center
+($y_{\text{cam}} = -0.4$\,m, because $y_{\text{cam}}$ points down).
+
+\medskip
+\noindent\textbf{Step 2: Apply the intrinsic matrix
+(Equation~\ref{eq:projection}).}
+
+The depth scalar is $s = z_{\text{cam}} = 12.1$\,m.  Applying
+$\mathbf{K}$:
+\begin{align*}
+  u &= f_x \cdot \frac{x_{\text{cam}}}{z_{\text{cam}}} + c_x
+     = 1{,}200 \times \frac{-3.2}{12.1} + 960
+     \approx -317.4 + 960
+     \approx 643\ \text{px}, \\[6pt]
+  v &= f_y \cdot \frac{y_{\text{cam}}}{z_{\text{cam}}} + c_y
+     = 1{,}200 \times \frac{-0.4}{12.1} + 540
+     \approx -39.7 + 540
+     \approx 500\ \text{px}.
+\end{align*}
+The lamp post point projects to pixel $(u, v) = (643,\; 500)$ in the
+camera image: 317 pixels left of center and 40 pixels above it,
+consistent with a point to the left of and slightly above the
+camera's optical axis.  Both values lie well within the
+$1920 \times 1080$ image boundary.
+
+\medskip
+\noindent\textbf{Correspondence map for a vehicle camera.}
+In the fusion module, this projection is computed for the points of
+every occupied LiDAR pillar.  Pillar $j$ is aligned with image patch
+$i$, that is $(i, j) \in \mathcal{C}$, if any of the pillar's points
+projects into the pixel block of patch $i$.  Unlike the footprint
+rule of Equation~\eqref{eq:footprint_rule}, a pillar can now align
+with several patches: it is a vertical column, and its points spread
+up the image.  Points behind the camera ($s \le 0$) align with no
+patch.
+
+
+\subsection{The Cross-Attention Fusion Module}
+\label{sec:fusion}
+
+With the correspondence map $\mathcal{C}$ from
+Section~\ref{sec:footprint} (overhead tiles) or
+Section~\ref{sec:projection} (vehicle camera), the fusion proceeds
+through a \textbf{bidirectional cross-attention}
+block~\cite{chen2021crossvit, li2022bevformer}.  Let
+$\mathbf{T}^{\text{img}} \in \mathbb{R}^{N_{\text{img}} \times h}$
+be the image token matrix, where $N_{\text{img}}$ is the number of
+image patch tokens in the tile, and
+$\mathbf{T}^{\text{lid}} \in \mathbb{R}^{N_{\text{lid}} \times h}$
+be the LiDAR token matrix, where $N_{\text{lid}}$ is the number of
+occupied pillar tokens in the same tile.  Each row of
+$\mathbf{T}^{\text{img}}$ is one patch token produced by
+Equation~\eqref{eq:img_token}; each row of $\mathbf{T}^{\text{lid}}$
+is one pillar token produced by Equation~\eqref{eq:lidar_token}.
+
+\paragraph{Scale of the real problem.}
+
+To appreciate why the geometric mask is essential, consider the
+level-13 S2 tile centered on the 7th arrondissement of Paris
+introduced in Table~\ref{tab:tile_example}.  At 0.5\,m pixel
+resolution with patch size $p = 16$, the tile produces
+$N_{\text{img}} = 22{,}500$ image patch tokens from a
+$150 \times 150$ patch grid.  The same tile yields approximately
+$N_{\text{lid}} \approx 180{,}000$ occupied LiDAR pillar tokens
+in a dense urban scene.  The raw attention score matrix
+$\mathbf{Q}^{\text{img}}(\mathbf{K}^{\text{lid}})^T$ would therefore
+contain $22{,}500 \times 180{,}000 \approx 4 \times 10^9$ entries,
+almost all of them for image patch and pillar pairs that are not on
+the same ground.  The geometric mask $\mathbf{M}_{\mathcal{C}}$ sets
+all non-aligned entries to $-\infty$, so that after softmax they
+contribute zero weight.  Under the footprint rule each pillar is
+aligned with exactly one patch, so only $N_{\text{lid}} = 180{,}000$
+pairs remain: each 8\,m patch covers $40 \times 40 = 1{,}600$ pillar
+cells, of which about $180{,}000 / 22{,}500 = 8$ are occupied on
+average.  If the attention is computed only for these pairs (each
+patch gathers its own pillars) rather than as a dense matrix that is
+masked afterwards, the work drops by a factor of $22{,}500$, about
+four orders of magnitude.
+
+\paragraph{Bidirectional cross-attention.}
+
+\textbf{Image attends to LiDAR (visual queries, geometric values).}
+Each image patch token asks: ``What is the 3D geometry of the scene
+region I am looking at?''  The query, key, and value projections are:
+
+\begin{equation}
+  \mathbf{Q}^{\text{img}} = \mathbf{T}^{\text{img}}\,\mathbf{W}^Q,\quad
+  \mathbf{K}^{\text{lid}} = \mathbf{T}^{\text{lid}}\,\mathbf{W}^K,\quad
+  \mathbf{V}^{\text{lid}} = \mathbf{T}^{\text{lid}}\,\mathbf{W}^V
+  \label{eq:img2lid_qkv}
+\end{equation}
+
+\begin{equation}
+  \widetilde{\mathbf{T}}^{\text{img}} =
+    \mathrm{softmax}\!\!\left(
+      \frac{\mathbf{Q}^{\text{img}}(\mathbf{K}^{\text{lid}})^T}{\sqrt{d_k}}
+      + \mathbf{M}_{\mathcal{C}}
+    \right)\mathbf{V}^{\text{lid}}
+  \label{eq:img2lid_attn}
+\end{equation}
+
+where $\mathbf{M}_{\mathcal{C}} \in \{0, -\infty\}^{N_{\text{img}}
+\times N_{\text{lid}}}$ is the geometric mask: entry $(i,j)$ is $0$
+if $(i, j) \in \mathcal{C}$, that is, if image patch $i$ and LiDAR
+pillar $j$ are aligned by Equation~\eqref{eq:footprint_rule} or
+Equation~\eqref{eq:projection}, and $-\infty$ otherwise.
+
+A row of $\mathbf{M}_{\mathcal{C}}$ can be entirely $-\infty$: an
+image patch may contain no occupied pillar at all, for example over
+open water, which often returns no LiDAR pulse.  Softmax is undefined
+for such a row.  Every exponential is zero, so the normalization
+divides 0 by 0, which floating-point arithmetic evaluates as NaN.
+We adopt the usual convention that a fully masked row produces a zero
+output vector; an implementation either skips those rows or replaces
+their NaN outputs with zeros.
+
+\textbf{LiDAR attends to Image (geometric queries, semantic values).}
+Each LiDAR pillar token asks: ``What is the semantic label of the
+surface I am pointing at?''  The symmetric query, key, and value
+projections are:
+
+\begin{equation}
+  \mathbf{Q}^{\text{lid}} = \mathbf{T}^{\text{lid}}\,\mathbf{W}^Q,\quad
+  \mathbf{K}^{\text{img}} = \mathbf{T}^{\text{img}}\,\mathbf{W}^K,\quad
+  \mathbf{V}^{\text{img}} = \mathbf{T}^{\text{img}}\,\mathbf{W}^V
+  \label{eq:lid2img_qkv}
+\end{equation}
+
+\begin{equation}
+  \widetilde{\mathbf{T}}^{\text{lid}} =
+    \mathrm{softmax}\!\!\left(
+      \frac{\mathbf{Q}^{\text{lid}}(\mathbf{K}^{\text{img}})^T}{\sqrt{d_k}}
+      + \mathbf{M}_{\mathcal{C}}^T
+    \right)\mathbf{V}^{\text{img}}
+  \label{eq:lid2img_attn}
+\end{equation}
+
+The mask in this direction is $\mathbf{M}_{\mathcal{C}}^T \in
+\{0,-\infty\}^{N_{\text{lid}} \times N_{\text{img}}}$: transposing
+$\mathbf{M}_{\mathcal{C}}$ simply swaps the query and key dimensions,
+so that pillar $j$ is permitted to attend to patch $i$ if and only
+if patch $i$ was permitted to attend to pillar $j$ in the forward
+direction.  The geometric alignment relation is symmetric.
+
+The two enhanced token sequences are concatenated and passed through
+a shared MLP to produce the fused geo-spatial embedding:
+
+\begin{equation}
+  \mathbf{T}^{\text{geo}} =
+    \mathrm{MLP}\!\left(
+      \left[\widetilde{\mathbf{T}}^{\text{img}}
+      \;\big\|\;
+      \widetilde{\mathbf{T}}^{\text{lid}}\right]
+    \right)
+    \in \mathbb{R}^{(N_{\text{img}} + N_{\text{lid}}) \times h}
+  \label{eq:geo_embedding}
+\end{equation}
+
+where $\|\cdot\|$ denotes row-wise concatenation along the token
+dimension, giving a total of $N_{\text{img}} + N_{\text{lid}}$ fused
+tokens each of dimension $h$.
+
+\paragraph{Toy example: mask construction and masked attention.}
+
+We illustrate the mask using the vehicle-camera scene of
+Section~\ref{sec:projection}, reduced to 4 image patch tokens and
+4 LiDAR pillar tokens.  The $1920 \times 1080$ camera image is cut
+into a $2 \times 2$ grid of patches, each $960 \times 540$ pixels:
+\begin{itemize}
+  \item $I_{11}$ (top-left, $u < 960$, $v < 540$): contains pixel
+    $(643, 500)$, the lamp post point from the worked example.
+  \item $I_{12}$ (top-right): open sky above a low garden wall on the
+    right-hand (South) side of the street.
+  \item $I_{21}$ (bottom-left): the road surface in front of the
+    vehicle and the foot of the lamp post.
+  \item $I_{22}$ (bottom-right): the garden wall.
+\end{itemize}
+The four LiDAR pillars, projected with Equation~\eqref{eq:projection}
+using the same $\mathbf{K}$, $\mathbf{R}$ and $\mathbf{t}$, are:
+\begin{itemize}
+  \item $L_1$: the lamp post pillar at $(e,n) = (12.4, 3.1)$\,m.  Its
+    points run from the road (1.8\,m below the sensor) to 3.0\,m
+    above the sensor, so they project to $u = 643$ and
+    $v = 282$ to $758$.  The pillar spans $I_{11}$ and $I_{21}$.
+  \item $L_2$: a road surface pillar at $(e,n) = (8.0, 1.5)$\,m,
+    which projects to $(711, 883)$ in $I_{21}$.
+  \item $L_3$: a garden wall pillar at $(e,n) = (15.0, -4.0)$\,m,
+    2\,m high, which projects to $u = 1{,}278$ and $v = 556$ to $720$,
+    inside $I_{22}$.
+  \item $L_4$: a parked car behind the vehicle at
+    $(e,n) = (-15.0, 5.0)$\,m.  Its depth is $s = -15.3$\,m, so it is
+    behind the camera and projects into no patch.
+\end{itemize}
+
+\noindent The geometric correspondence map $\mathcal{C}$ gives the
+following mask:
+
+\begin{equation}
+  \mathbf{M}_{\mathcal{C}} =
+  \bordermatrix{
+        & L_1      & L_2      & L_3      & L_4      \cr
+    I_{11} & 0        & -\infty  & -\infty  & -\infty  \cr
+    I_{12} & -\infty  & -\infty  & -\infty  & -\infty  \cr
+    I_{21} & 0        & 0        & -\infty  & -\infty  \cr
+    I_{22} & -\infty  & -\infty  & 0        & -\infty
+  }
+  \label{eq:mask_example}
+\end{equation}
+
+\noindent Row $I_{12}$ is entirely $-\infty$: the sky patch has no
+aligned LiDAR pillar, because no laser pulse returns from open sky.
+Column $L_4$ is also entirely $-\infty$, so in the reverse direction
+(Equation~\ref{eq:lid2img_attn}) the car pillar has no image patch
+to attend to.  Column $L_1$ has two zeros, because the lamp post
+spans two patches.
+
+Now suppose the raw (unmasked) attention scores
+$\mathbf{Q}^{\text{img}}(\mathbf{K}^{\text{lid}})^T / \sqrt{d_k}$
+for this toy scene are:
+
+\begin{equation}
+  \mathbf{S} =
+  \bordermatrix{
+        & L_1  & L_2  & L_3  & L_4  \cr
+    I_{11} & 2.1  & 0.4  & 1.8  & -0.3 \cr
+    I_{12} & 0.3  & 0.1  & 1.6  &  0.2 \cr
+    I_{21} & 0.6  & 1.9  & 1.4  &  0.2 \cr
+    I_{22} & 0.1  & 0.3  & -0.2 &  0.5
+  }
+  \label{eq:scores_example}
+\end{equation}
+
+Adding $\mathbf{M}_{\mathcal{C}}$ and applying softmax row-wise, with
+the zero-output convention for the fully masked row $I_{12}$:
+
+\begin{equation}
+  \mathbf{S} + \mathbf{M}_{\mathcal{C}} =
+  \bordermatrix{
+        & L_1      & L_2      & L_3      & L_4      \cr
+    I_{11} & 2.1      & -\infty  & -\infty  & -\infty  \cr
+    I_{12} & -\infty  & -\infty  & -\infty  & -\infty  \cr
+    I_{21} & 0.6      & 1.9      & -\infty  & -\infty  \cr
+    I_{22} & -\infty  & -\infty  & -0.2     & -\infty
+  }
+\end{equation}
+
+\begin{equation}
+  \mathrm{softmax}(\mathbf{S} + \mathbf{M}_{\mathcal{C}}) =
+  \bordermatrix{
+        & L_1   & L_2   & L_3   & L_4  \cr
+    I_{11} & 1.000 & 0     & 0     & 0    \cr
+    I_{12} & 0     & 0     & 0     & 0    \cr
+    I_{21} & 0.214 & 0.786 & 0     & 0    \cr
+    I_{22} & 0     & 0     & 1.000 & 0
+  }
+  \label{eq:softmax_example}
+\end{equation}
+
+Four observations follow directly from
+Equation~\eqref{eq:softmax_example}.  First, patch $I_{11}$ gives all
+of its weight to the lamp post pillar $L_1$.  Its raw score for the
+wall pillar $L_3$ was 1.8, nearly as high as for $L_1$, but $L_3$
+does not project into $I_{11}$, so the mask removes it.  Second,
+patch $I_{21}$ (road) attends to $L_2$ and $L_1$ with weights 0.786
+and 0.214: it takes most of its geometry from the road surface and
+some from the foot of the lamp post, weighted by their learned
+similarity to the patch's visual features.  Third, patch $I_{22}$
+attends only to the wall pillar $L_3$, with weight 1.000, even though
+its raw score for $L_3$ ($-0.2$) was its lowest: the mask decides
+which pillars are candidates, and the scores only rank the
+candidates.  Fourth, patch $I_{12}$ (sky) produces a zero output, so
+its enhanced representation $\widetilde{\mathbf{T}}^{\text{img}}_{I_{12}}$
+carries no geometric information from LiDAR.  That is the correct
+behaviour for a region where no 3D surface was measured.  The
+geometric mask has enforced physically consistent cross-modal
+attention with no additional learned parameters.
+
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.90\textwidth]{images/cross_attention_fusion.png}
+  \caption{Bidirectional cross-attention fusion module.  Image
+    tokens (blue) and LiDAR tokens (orange) exchange information
+    through two cross-attention blocks.  The geometric mask
+    $\mathbf{M}_{\mathcal{C}}$ restricts each block to aligned token
+    pairs; it comes from footprint overlap for overhead tiles
+    (Equation~\ref{eq:footprint_rule}) or from the camera projection
+    $\mathbf{K}[\mathbf{R} \mid \mathbf{t}]$ for a vehicle camera
+    (Equation~\ref{eq:projection}).  The LiDAR-to-image block uses
+    the transposed mask.  The two enriched sequences are concatenated
+    along the token dimension and passed through a shared MLP to give
+    the fused representation $\mathbf{T}^{\text{geo}}$.}
+  \label{fig:cross_modal_fusion}
+\end{figure}
+ 
+ 
+% ------------------------------------------------------------------
+\section{The Compositional GFM Family}
+\label{sec:compositional_gfm}
+% ------------------------------------------------------------------
+
+The architecture developed in Sections~\ref{sec:tokenization}
+through~\ref{sec:fusion} was presented in terms of two specific
+sensor modalities, satellite imagery and ground-vehicle LiDAR,
+fused through bidirectional cross-attention to produce a geo-spatial
+embedding $\mathbf{T}^{\text{geo}}$.  This two-modality design is
+not, however, the only configuration a geo-spatial foundational model
+can take.  The same universal tokenization backbone supports a much
+richer family of configurations, each combining different input
+modalities to address different map production tasks.  This section
+formalizes that family.
+
+% ------------------------------------------------------------------
+\subsection{The Universal Tokenization Backbone}
+% ------------------------------------------------------------------
+
+The key insight is that every spatially grounded data source,
+whether a satellite image patch, a LiDAR pillar, an OSM road segment,
+or a POI record, can be represented as a token of the same form:
+
+\begin{equation}
+  \mathbf{t}^{(m)}_i =
+    \underbrace{
+      \mathbf{W}^{(m)}_{\text{proj}}\,\psi^{(m)}(x_i)
+    }_{\text{feature value}}
+    +\;
+    \underbrace{
+      \text{pos\_emb}(c_\ell,\, \boldsymbol{\delta}_i)
+    }_{\text{geographic position}}
+    \;\in\; \mathbb{R}^h
+  \label{eq:universal_token}
+\end{equation}
+
+where $m$ indexes the modality, $\psi^{(m)}$ is the
+modality-specific feature extractor that maps the raw data element
+$x_i$ to a feature vector, $\mathbf{W}^{(m)}_{\text{proj}} \in
+\mathbb{R}^{h \times d_m}$ is a learned linear projection to the
+shared hidden dimension $h$, and $\text{pos\_emb}(c_\ell,
+\boldsymbol{\delta}_i)$ is the hierarchical S2 positional embedding
+of Equation~\eqref{eq:pos_emb}.  The positional embedding is
+computed identically for every modality: the geographic coordinates
+of each data element are mapped to the unit sphere with
+Equation~\eqref{eq:ecef_to_sphere}, assigned to an S2 cell at the
+operating level $\ell$, and given an ENU offset $\boldsymbol{\delta}_i$ from
+the cell center.  All tokens live in the same $\mathbb{R}^h$
+embedding space after projection, so the Transformer backbone can
+attend across modalities without any modality-specific modification
+to the attention mechanism.
+
+The modality distinction is carried entirely by the feature
+projector $\mathbf{W}^{(m)}_{\text{proj}}$ and the feature
+extractor $\psi^{(m)}$, which map fundamentally different raw
+representations (pixel intensity tensors, LiDAR point
+aggregations, OSM tag embeddings, POI attribute vectors) into
+the shared space.  No explicit modality type embedding is needed:
+the projected feature values of different modalities are
+sufficiently distinct that the model learns to distinguish them
+from feature content alone.  New modalities are incorporated
+by adding a new feature extractor $\psi^{(m)}$ and projection
+matrix $\mathbf{W}^{(m)}_{\text{proj}}$ without modifying the
+backbone architecture.
+
+Within any GFM configuration, the available input modalities play
+one of two roles.  \textbf{Sensor observations}, the satellite
+imagery tokens $\mathbf{T}^{\text{img}}$ and LiDAR pillar tokens
+$\mathbf{T}^{\text{lid}}$, are the primary inputs from which
+the model derives map representations.  These tokens are
+\textbf{partially masked} during pre-training: fractions
+$\rho_{\text{img}}$ of image patches and $\rho_{\text{lid}}$ of
+pillars, determined by the modality sampling of
+Section~\ref{sec:pretraining_objectives}, have their feature
+term replaced by a learned \texttt{[MASK]} embedding, and the
+model is trained to reconstruct the masked values from unmasked
+context.
+
+Masking replaces the feature term only.  Recalling the token form
+of Equation~\eqref{eq:universal_token}, a masked token is
+\begin{equation}
+  \mathbf{t}_i = \mathbf{e}_{\texttt{[MASK]}}
+    + \text{pos\_emb}(c_\ell, \boldsymbol{\delta}_i),
+  \qquad i \in \mathcal{M}
+  \label{eq:masked_token}
+\end{equation}
+so that the geodetic position survives masking intact.  This is
+not a detail of implementation.  Were the positional term also
+replaced, every masked token in a tile would be the same vector,
+the model would have no way to determine \emph{which} location it
+was being asked to reconstruct, and the reconstruction objective
+would be ill-posed.  A masked token still asserts that something
+exists at a specific S2 cell and sub-cell offset; it withholds
+only what that something is.
+\textbf{Conditioning context}, the Base Map tokens
+$\mathbf{T}^{\text{map}}$ and POI tokens $\mathbf{T}^{\text{poi}}$,
+encodes structured prior knowledge that is \textbf{never
+masked}.  These tokens are always fully visible, prepended to
+the sensor observation tokens:
+
+\begin{equation}
+  \text{input sequence} =
+    \Bigl[
+      \underbrace{
+        \mathbf{T}^{\text{map}} \;\big\|\; \mathbf{T}^{\text{poi}}
+      }_{\text{conditioning context: always visible}}
+      \;\Big\|\;
+      \underbrace{
+        \mathbf{T}^{\text{img}}_{\text{masked}}
+        \;\big\|\;
+        \mathbf{T}^{\text{lid}}_{\text{masked}}
+      }_{\text{sensor observations: partially masked}}
+    \Bigr]
+  \label{eq:input_sequence}
+\end{equation}
+
+The conditioning context plays the role of a structural prior: it
+tells the model what is already known about the geographic area
+before the sensor observations are processed, analogous to a system
+prompt in a language model that is always visible and never a
+target for reconstruction.  When a Base Map is available, the model
+does not need to rediscover road topology from raw sensor data;
+it can focus its capacity on the finer-grained details that sensor
+observations provide.  When no prior map exists, as in
+data-sparse regions where neither OSM coverage nor POI data is
+available, the conditioning context is simply empty and the
+model operates on sensor observations alone, which is a degenerate
+special case of Equation~\eqref{eq:input_sequence} with
+$\mathbf{T}^{\text{map}}$ and $\mathbf{T}^{\text{poi}}$ absent.
+
+% ------------------------------------------------------------------
+\subsection{Tokenizing the Conditioning Context}
+% ------------------------------------------------------------------
+\label{sec:conditioned-context}
+Satellite imagery and LiDAR tokenization were developed in
+Section~\ref{sec:tokenization}.  We now describe how Base Map and
+POI data are tokenized using the same universal backbone
+(Equation~\ref{eq:universal_token}).
+
+\paragraph{Base Map tokenization.}
+
+An OSM Base Map tile contains three geometric primitive types
+(nodes, ways, and relations), each requiring a different feature
+extractor $\psi^{(m)}$ while sharing the same S2 positional
+embedding procedure.
+
+\textbf{Nodes} are point features.  Each node's geodetic
+coordinates $(\phi, \lambda)$ are mapped to the unit sphere and
+assigned to an S2 cell exactly as for a LiDAR pillar center.  The feature
+extractor aggregates the node's OSM tag attributes via a learned
+embedding table $\mathbf{E}_{\text{tag}} \in \mathbb{R}^{|\mathcal{T}|
+\times d_{\text{tag}}}$ over the vocabulary $\mathcal{T}$ of OSM
+key-value tag pairs (e.g.\ \texttt{tourism=attraction},
+\texttt{amenity=cafe}):
+\begin{equation}
+  \psi^{(\text{node})}(x_i) =
+    \frac{1}{T}\sum_{j=1}^{T} \mathbf{E}_{\text{tag}}(t_j)
+    \;\in\; \mathbb{R}^{d_{\text{tag}}}
+  \label{eq:node_feature}
+\end{equation}
+where $t_1, \ldots, t_T$ are the node's tags.  One node produces
+one token.
+
+\textbf{Ways} are spatially extended and cannot be represented as
+a single token.  Each way is sampled at a regular arc-length
+interval $\Delta s$, chosen close to the cell size at the operating
+S2 level so that consecutive waypoints usually fall in different
+cells, producing one token per waypoint.  The feature extractor at waypoint $k$ concatenates
+the tag embedding aggregate with the waypoint's normalized
+arc-length position $s_k/L \in [0,1]$ along the way, its local
+heading angle $\theta_k$, and its local curvature $\kappa_k$:
+\begin{equation}
+  \psi^{(\text{way})}_k(x) =
+    \Bigl[
+      \tfrac{1}{T}{\textstyle\sum_j} \mathbf{E}_{\text{tag}}(t_j)
+      \;\big\|\;
+      s_k/L
+      \;\big\|\;
+      \theta_k
+      \;\big\|\;
+      \kappa_k
+    \Bigr]
+  \label{eq:way_feature}
+\end{equation}
+The heading and curvature encode the road's local shape compactly.
+Curvature does not change if the whole road is rotated; heading
+does, and it is what tells the model which way the road points.
+
+\textbf{Relations} are tokenized as the union of their members'
+tokens: a member way contributes its waypoint tokens, and a member
+node its node token.  Each member token's feature vector
+$\psi^{(\text{mem})}_k(x)$, given by
+Equation~\eqref{eq:node_feature} or~\eqref{eq:way_feature}, is
+augmented with the relation's own tag embedding and a learned role
+embedding $\mathbf{e}_{\text{role}}$ (encoding roles such as
+\texttt{outer} and \texttt{inner} for way members, or \texttt{stop}
+for a bus stop node):
+\begin{equation}
+  \psi^{(\text{rel})}_k(x) =
+    \Bigl[
+      \psi^{(\text{mem})}_k(x)
+      \;\big\|\;
+      \tfrac{1}{T}{\textstyle\sum_j} \mathbf{E}_{\text{tag}}(t^{\text{rel}}_j)
+      \;\big\|\;
+      \mathbf{e}_{\text{role}}
+    \Bigr]
+  \label{eq:rel_feature}
+\end{equation}
+
+\paragraph{POI tokenization.}
+
+A POI record is a point feature whose geographic coordinates map
+directly to one S2 cell and one token.  The feature extractor
+combines four attribute types:
+
+\begin{itemize}
+  \item \textbf{Category}: encoded via a learned embedding table
+    $\mathbf{E}_{\text{cat}} \in \mathbb{R}^{|\mathcal{C}|
+    \times d_{\text{cat}}}$ over the POI category vocabulary
+    $\mathcal{C}$.
+
+  \item \textbf{Scalar attributes}: rating, log-scaled review
+    count, and price level, normalized to $[0,1]$ and encoded
+    by a small MLP.
+
+  \item \textbf{Temporal attributes}: opening hours encoded as
+    a 168-dimensional binary vector (one bit per hour of the
+    week) and projected by a learned linear layer.
+
+  \item \textbf{Name}: the POI name string encoded via the
+    model's own text embedding layer, which carries implicit
+    semantic content learned during pre-training: the model
+    already associates \emph{Café de Flore} with a historic
+    Parisian café, \emph{Hôpital Necker} with a children's
+    hospital, and so on.
+\end{itemize}
+
+The four components are concatenated to form the POI feature
+vector $\psi^{(\text{poi})}(x_i) \in \mathbb{R}^{d_{\text{poi}}}$,
+which is then projected to $\mathbb{R}^h$ by
+$\mathbf{W}^{(\text{poi})}_{\text{proj}}$ via
+Equation~\eqref{eq:universal_token}.
+
+% ------------------------------------------------------------------
+\subsection{A Taxonomy of GFM Configurations}
+% ------------------------------------------------------------------
+
+With the universal tokenization backbone established, a rich family
+of GFM configurations emerges by varying which modalities serve as
+sensor observations and which serve as conditioning context.
+Table~\ref{tab:gfm_types} summarizes the practically important
+configurations.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Representative configurations of the compositional GFM
+    family.  Sensor observations are partially masked during
+    pre-training; conditioning context is always fully visible.
+    Satellite imagery can be added to the HD Map types (2, 4, 6) as
+    wide-area context after co-registration.
+    All configurations share the same universal tokenization
+    backbone and Transformer architecture; they differ only in
+    which modalities are present and in the SFT output head.}
+  \label{tab:gfm_types}
+  \renewcommand{\arraystretch}{1.25}
+  \begin{tabular}{p{1.2cm} p{3.6cm} p{2.8cm} p{2.2cm} p{1.8cm}}
+    \hline
+    \textbf{Type} &
+    \textbf{Sensor observations} &
+    \textbf{Conditioning context} &
+    \textbf{Output} &
+    \textbf{Accuracy} \\
+    \hline
+    1 &
+    Satellite imagery &
+    None &
+    Base Map &
+    Metre-level \\
+
+    2 &
+    Ground LiDAR + vehicle cameras &
+    None &
+    HD Map &
+    Centimetre-level \\
+
+    3 &
+    Satellite imagery &
+    Base Map &
+    Updated Base Map &
+    Metre-level \\
+
+    4 &
+    Ground LiDAR + vehicle cameras &
+    Base Map &
+    HD Map &
+    Centimetre-level \\
+
+    5 &
+    Satellite imagery &
+    POI data &
+    Base Map &
+    Metre-level \\
+
+    6 &
+    Ground LiDAR + vehicle cameras &
+    Base Map + POI &
+    HD Map &
+    Centimetre-level \\
+    \hline
+  \end{tabular}
+\end{table}
+
+Several observations follow from Table~\ref{tab:gfm_types}.
+
+\textbf{Type 1 vs Type 3.}  Both produce a Base Map from satellite
+imagery, but Type~3 conditions on an existing Base Map.  Type~3 is
+therefore not building a map from scratch.  It is asking: given
+what we already know about this area, what has changed and what
+needs updating?  This is a substantially easier problem than Type~1
+and should yield higher-accuracy updates with less SFT data.
+Type~3 is the natural configuration for map freshness and
+maintenance tasks, where a high-quality Base Map already exists
+but may be months or years out of date.
+
+\textbf{Type 2 vs Type 4.}  The addition of Base Map conditioning
+in Type~4 dramatically narrows the search space for the HD Map
+decoder.  Instead of inferring road topology from LiDAR geometry
+alone, the model is told where the roads are and can concentrate
+its capacity on resolving lane-level detail: the
+centimetre-accurate positions of lane boundaries, stop lines, and
+sign faces that the Base Map does not encode.  Type~4 is the most
+commercially important configuration for autonomous driving HD
+map production, because high-quality global Base Maps already
+exist (OSM) while centimetre-accurate HD Maps do not.
+
+\textbf{Type 5.}  POI data resolves semantic ambiguities that
+satellite imagery alone cannot.  Two buildings that are visually
+indistinguishable from above (same footprint, same roof texture,
+same size) may be a school and a factory, implying completely
+different road network attributes (school zones, pedestrian
+crossings, speed limits versus heavy vehicle access routes).  POI
+conditioning provides this semantic disambiguation at no additional
+sensor cost, making Type~5 particularly valuable for Base Map
+attribute prediction in data-sparse regions where ground-survey
+verification is not feasible.
+
+\textbf{Type 6.}  The richest configuration combines all available
+information: ground LiDAR and vehicle camera imagery as sensor
+observations, with satellite imagery for wider context, conditioned on existing Base Map topology and POI
+semantics.  This configuration most closely mirrors real-world HD
+map production pipelines, where prior map knowledge is routinely used to guide and
+constrain the automated extraction of lane-level detail.
+
+The table is illustrative rather than exhaustive.  The
+compositional framework supports any combination of the available
+modalities: for example, aerial LiDAR as a sensor observation
+for DEM production, or street-level imagery as an additional
+observation stream for façade-level semantic enrichment.  Any new
+modality is incorporated by adding a modality-specific feature
+extractor $\psi^{(m)}$ and projection matrix
+$\mathbf{W}^{(m)}_{\text{proj}}$ without modifying the backbone
+Transformer architecture.
+
+% ------------------------------------------------------------------
+\section{From Architecture to Training}
+\label{sec:to_training}
+% ------------------------------------------------------------------
+
+Chapters~\ref{ch:geospatial_fundamentals} and~\ref{ch:geospatial_fm}
+have built the model from the ground up.  Geodetic coordinates and the
+ECEF and ENU frames give every measurement a single, distortion-free
+home on the Earth.  S2 cells and the Hilbert curve turn that home into
+a discrete, locality-preserving token space.  Patch and pillar tokenization place imagery and LiDAR in it,
+the footprint and projection rules decide which tokens describe the
+same ground, and masked cross-attention fuses them.  The universal
+token form then extends the same machinery to Base Map and POI data,
+giving the family of configurations in Table~\ref{tab:gfm_types}.
+
+What these chapters have not said is how such a model is trained, and the
+answer depends on which product it is for.  Base Maps and HD Maps are
+built from different sensors in practice, at different scales and
+with different coverage, and a single training recipe cannot serve
+both well.  Chapter~\ref{ch:gfm_training} therefore treats the two
+settings separately: a Base Map and terrain regime built on overhead
+imagery and airborne LiDAR, and an HD Map regime built on ground LiDAR
+and vehicle cameras.  It develops the self-supervised pre-training
+objectives, the fine-tuning that turns the backbone into a map
+generator, and the open datasets that make both possible.
