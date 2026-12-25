@@ -1,0 +1,1711 @@
+%% ============================================================
+%%  Chapter: Geo-spatial Fundamentals for Base Maps and HD Maps
+%%  Revision 2 – full elaboration with self-contained math,
+%%  analogies, algorithms, and AI-image figure prompts
+%% ============================================================
+
+\chapter{Geo-spatial Fundamentals for Base Maps and HD Maps}
+\label{ch:geospatial_fundamentals}
+
+ % ------------------------------------------------------------------
+\section{Introduction}
+% ------------------------------------------------------------------
+
+Throughout this book we have built models that process language and
+images.  Language unfolds on a one-dimensional canvas of tokens;
+images unfold on a two-dimensional pixel grid.  In both cases the
+\emph{geometry} of the input is flat: tokens are equally spaced in
+sequence, pixels are equally spaced on a rectangular lattice, and
+Euclidean distance is the natural measure of proximity.
+
+Now we turn to a fundamentally different canvas: the surface of the
+Earth.  The Earth is not flat, and the data we collect about it does
+not live on a Euclidean plane.  Roads curve around hills, distances
+shrink as you approach the poles, and a ``straight'' path from New
+York to London is actually an arc thousands of kilometers long.
+Building a generative model that understands the physical world at
+centimeter accuracy requires rethinking every element of the pipeline
+we have assembled in previous chapters: how we represent
+coordinates, to how we tokenize space, to how we fuse sensor
+modalities, to what self-supervised objectives we optimize.
+
+This chapter addresses two related products:
+
+\begin{itemize}
+\item \textbf{Base Maps} are meter-level-accurate topological
+  representations of the world: road networks, building footprints,
+  terrain elevation, and administrative boundaries.  They answer
+  questions like: ``Is there a road here?  Which way does it run?
+  How high is this hill?''
+
+\item \textbf{High-Definition (HD) Maps} are centimeter-level-accurate,
+  semantically rich representations of the immediate driving
+  environment.  They answer questions like: ``Exactly where is the
+  left edge of the rightmost lane, at the height of the road surface?
+  Is that white marking a stop line or a crosswalk?  What is the
+  posted speed limit for this lane?''
+\end{itemize}
+
+A human driver consults a base map to plan a route from home to the
+airport.  The self-driving software that takes over once the car is
+underway consults an HD map to keep the vehicle centered in its lane
+at highway speed.  The two products differ in resolution by roughly
+two orders of magnitude (meters versus centimeters), but a
+\emph{Geo-spatial Foundational Model} must span both: it must
+understand a continent's worth of road topology \emph{and} the
+precise 3D shape of a single curb.
+
+Building such a model from sensor data requires fusing two
+complementary modalities.  \textbf{Satellite and camera imagery}
+($\mathcal{I}_{2D}$) is rich in semantic texture (paint color, shadow
+patterns, vegetation type) but contains no direct depth information.
+\textbf{LiDAR point clouds} ($P$) provide centimeter-accurate 3D
+geometry but are sparse in semantic content; a LiDAR return tells you
+\emph{where} a surface is, but not \emph{what} it is.  Together, the
+two modalities complement each other perfectly: imagery supplies the
+``what,'' LiDAR supplies the ``where and how high.''
+
+What makes this fusion problem unusually demanding is that Base Maps
+and HD Maps are not merely different in resolution; they are
+different in kind.  A Base Map encodes topology: which roads connect
+to which intersections, which buildings bound which city blocks.  An
+HD Map encodes geometry: the precise three-dimensional position of
+every lane edge, every painted marking, every sign face.  Both
+representations mix discrete structure with continuous coordinates,
+and both must ultimately be grounded in a single, physically
+consistent model of the Earth's surface.  Before we can design the
+neural architecture that produces these representations, we must
+therefore establish the geometric foundation on which they rest: a
+rigorous treatment of how points on the Earth's curved surface are
+measured, represented, and transformed.
+
+This chapter and the two that follow develop the full mathematical
+and architectural framework for a Geo-spatial Foundational Model.  We will
+encounter four core technical challenges, each requiring its own
+principled solution:
+
+\begin{enumerate}
+\item \textbf{Spheroidal geometry.}  The Earth is an oblate spheroid,
+  not a flat plane.  We must transform between coordinate systems
+  (geodetic, ECEF, ENU)~\cite{nima2000wgs84} to enable globally
+  consistent, distortion-free neural computation.
+
+\item \textbf{Spatial tokenization.}  Transformers~\cite{vaswani2017attention}
+  consume discrete tokens.  We must discretize the Earth's continuous
+  curved surface into approximately equal-area cells~\cite{s2geometry}
+  and linearize the result into a 1-D sequence that preserves spatial
+  locality~\cite{hilbert1891}.
+
+\item \textbf{Multi-modal fusion.}  Camera images and LiDAR scans must
+  be brought into a shared embedding space respecting the laws of
+  projective geometry~\cite{hartley2003multiple}, so the model can
+  learn that a particular visual texture in imagery implies a
+  particular 3D profile in LiDAR.
+
+\item \textbf{Semantic and geometric learning.}  HD maps encode
+  discrete semantic labels (lane type, sign category) alongside
+  continuous geometry (3D polyline coordinates).  We must design
+  self-supervised pre-training objectives~\cite{he2022masked} and
+  multi-task output heads that handle both simultaneously.
+\end{enumerate}
+
+This chapter lays the geo-spatial foundations that every later step
+relies on: the shape of the Earth and its height references, the
+coordinate frames, the camera and LiDAR models that turn raw sensor
+measurements into points on the Earth, and the data structures of
+Base Maps and HD Maps.  Chapter~\ref{ch:geospatial_fm} builds the
+model on these foundations, addressing spatial tokenization and
+multi-modal fusion.  Chapter~\ref{ch:gfm_training} addresses the
+fourth challenge: how the model is pre-trained and fine-tuned in the
+two settings where map data is actually collected.  We develop each challenge in order, building
+intuition with analogies before grounding every concept in rigorous
+mathematics, exactly as we approached the continuity equation and
+optimal transport in Chapter~\ref{ch:flow-models}.  We begin in Section~\ref{sec:geodetic} by establishing
+the coordinate systems that underpin every subsequent calculation:
+the WGS~84 spheroid, the global ECEF frame, and the vehicle-local
+ENU frame.  Only once those foundations are in place do we turn, in
+Section~\ref{sec:representations}, to the precise data structures
+that Base Maps and HD Maps use to represent the world: structures
+whose full meaning can only be appreciated once the coordinate
+machinery is understood.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.95\textwidth]{images/geospatial_overview.png}
+  \caption{High-level pipeline of the Geo-spatial Foundational Model
+    (GFM).  Raw sensor inputs (satellite imagery and vehicle LiDAR)
+    are preprocessed into a common geodetic frame, tokenized into
+    spatial tokens, fused by cross-attention, and decoded into HD Map
+    layers (lane geometry, semantic labels) and Base Map topology.}
+  \label{fig:geospatial_overview}
+\end{figure}
+
+ 
+
+% ------------------------------------------------------------------
+\section{The Geodetic Foundation: Modeling the Spheroid}
+% ------------------------------------------------------------------
+ 
+\subsection{Why the Earth's Shape Matters for Neural Networks}
+ 
+Every cartography student learns the bitter lesson early: you cannot
+peel an orange and flatten its skin without tearing or stretching.
+There is no perfect 2-D map of the Earth: every projection preserves
+some properties at the expense of others.  The Mercator projection
+preserves angles (useful for navigation) but wildly distorts areas:
+Greenland appears as large as Africa, when Africa is in fact 14 times
+larger.  The Mollweide projection preserves areas but distorts shapes.
+No single projection is distortion-free everywhere~\cite{snyder1987map}.
+ 
+For a neural network, map projection distortions are not merely an
+aesthetic inconvenience; they are a source of systematic bias.  A
+model trained on Mercator-projected tiles would implicitly learn that
+road widths grow as you approach the poles, that buildings in Norway
+are larger than buildings in Nigeria, and that distances are compressed
+near the equator relative to high latitudes.  These are not properties
+of the real world; they are artifacts of the projection.
+ 
+The principled fix is to abandon projections altogether and work in a
+coordinate system that represents the Earth as it physically is: an
+\textbf{oblate spheroid}.  An oblate spheroid is what you get if you
+take a perfect sphere and slightly flatten it along one axis.  The
+Earth bulges at the equator due to its rotation; its equatorial radius
+is approximately 6,378 km, while its polar radius is approximately
+6,357 km, a difference of about 21 km, or 0.34\%~\cite{nima2000wgs84}.
+ 
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.78\textwidth]{images/wgs84_spheroid.png}
+  \caption{The WGS 84 oblate spheroid, the international standard
+    for Earth's shape used by GPS and mapping systems worldwide.
+    The semi-major axis $a$ (equatorial radius) exceeds the
+    semi-minor axis $b$ (polar radius) by $\approx$21 km.  A
+    surface point $P$ is specified geodetically by latitude
+    $\phi$ (angle from the equatorial plane), longitude $\lambda$
+    (angle around the polar axis), and altitude $h$ above the
+    ellipsoid surface.}
+  \label{fig:wgs84}
+\end{figure}
+ 
+\subsection{The WGS 84 Standard}
+\label{sec:geodetic}
+
+The international standard for Earth's shape is the \textbf{World
+Geodetic System 1984 (WGS 84)}~\cite{nima2000wgs84}, the same
+ellipsoid used by GPS satellites.  The shape of the WGS 84
+ellipsoid is fixed by two of its defining constants:
+ 
+\begin{align}
+  a &= 6{,}378{,}137.0\ \text{m} \quad \text{(semi-major / equatorial radius)} \\
+  f &= \frac{1}{298.257223563} \quad \text{(flattening)}
+\end{align}
+ 
+Every other geometric property of the ellipsoid follows from these
+two.  The semi-minor
+(polar) radius is $b = a(1-f) \approx 6{,}356{,}752.3$ m.  The
+\textbf{first eccentricity squared} $e^2$ quantifies how much the
+spheroid deviates from a perfect sphere:
+ 
+\begin{equation}
+  e^2 = \frac{a^2 - b^2}{a^2} = 2f - f^2 \approx 0.00669437999014
+  \label{eq:eccentricity}
+\end{equation}
+ 
+On a perfect sphere $e^2 = 0$; on the Earth $e^2 \approx 0.0067$,
+confirming that the deviation from sphericity is small but non-trivial.
+ 
+\subsection{Heights: Ellipsoid, Geoid and Mean Sea Level}
+\label{sec:heights}
+
+The ellipsoid fixes horizontal position, but it is not what people
+mean by height above sea level.  Three surfaces are involved
+(Figure~\ref{fig:height_datums}).  The \textbf{topography} is the
+physical ground.  The \textbf{reference ellipsoid}, here WGS~84, is the
+smooth mathematical surface defined above.  The \textbf{geoid} is the
+shape the ocean would take under the Earth's gravity and rotation
+alone, without winds and tides, extended through the continents as if
+by narrow canals~\cite{wikipedia2026geoid}.  Because the Earth's mass
+is unevenly distributed, the geoid undulates relative to the
+ellipsoid: it rises where material below is denser and dips where it
+is lighter.
+
+Two heights follow.  The \textbf{ellipsoidal height} $h$ is measured
+from the ellipsoid along its normal; it is what GNSS receivers report
+and what the ECEF conversion of Section~\ref{sec:ecef} needs.  The
+\textbf{orthometric height} $H$ is measured from the geoid; it is the
+height above mean sea level that maps and Digital Elevation Models
+(DEMs) report.  They differ by the \textbf{geoid height} $N$, the
+height of the geoid above the ellipsoid~\cite{wikipedia2026geoid}:
+\begin{equation}
+  h = H + N(\phi, \lambda).
+  \label{eq:height_relation}
+\end{equation}
+$N$ can have either sign.  It ranges from about $+85$\,m near Iceland
+to about $-106$\,m south of India, the Indian Ocean geoid
+low~\cite{wikipedia2026geoid}, so a pipeline that ignores it can
+misplace heights by up to about a hundred metres.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.9\textwidth]{images/height_datums.png}
+  \caption{The three surfaces behind every height (schematic, vertical
+    scale greatly exaggerated).  The geoid (mean sea level) undulates
+    above and below the smooth reference ellipsoid.  A DEM stores the
+    orthometric height $H$ of the ground above the geoid; ECEF needs
+    the ellipsoidal height $h$ above the ellipsoid; the two differ by
+    the geoid height $N$, which is negative where the geoid lies below
+    the ellipsoid.}
+  \label{fig:height_datums}
+\end{figure}
+
+\paragraph{How the geoid is computed.}
+Mean sea level over the continents cannot be measured with tide
+gauges; global DEMs instead use a geoid computed from the Earth's
+gravity field.  The computation has four steps.
+\begin{enumerate}
+  \item \textbf{Measure the gravity field.}  Satellite gravity
+    missions such as GRACE and GOCE measure its large-scale structure
+    from orbit.  Terrestrial gravity surveys, and over the oceans
+    gravity derived from satellite altimetry, supply the fine
+    detail~\cite{wikipedia2026geoid,pavlis2012egm2008}.
+  \item \textbf{Fit a spherical harmonic model.}  The combined data are
+    fitted by an expansion of the gravitational potential in spherical
+    harmonics of increasing degree~$n$.  EGM96 goes to degree
+    360~\cite{wikipedia2026geoid}.  EGM2008 is complete to degree and
+    order 2159, with additional coefficients to degree
+    2190~\cite{pavlis2012egm2008,wikipedia2026geoid}.  Degree 2160 corresponds to features
+    of $180^\circ / 2160 = 5'$, about 9\,km.
+  \item \textbf{Choose the equipotential.}  The geoid is the surface on
+    which the gravity potential $W$ (gravitational plus centrifugal)
+    equals one constant, $W = W_0$.  $W_0$ is chosen so that this
+    surface fits mean sea level over the oceans; the permanent
+    difference that remains, caused by currents and winds, is called
+    the ocean surface topography~\cite{wikipedia2026geoid}.
+  \item \textbf{Compute the geoid height.}  At each $(\phi, \lambda)$,
+    $N$ follows from Bruns' formula $N = T / \gamma$, where the
+    disturbing potential $T$ is the difference between the actual
+    potential and that of the reference ellipsoid, and $\gamma$ is the
+    ellipsoid's normal gravity~\cite{wikipedia2026geoid}.  The result
+    is published as a grid of $N$ values, which software and GNSS
+    receivers interpolate~\cite{wikipedia2026geoid}.
+\end{enumerate}
+
+\paragraph{Converting a DEM height.}
+Because $N(\phi, \lambda)$ is precomputed, converting a DEM height to
+an ellipsoidal height is a lookup and an addition with
+Equation~\eqref{eq:height_relation}.  The lookup must use the geoid
+model the DEM refers to: SRTM heights refer to EGM96~\cite{usgs2026srtm},
+while the Copernicus DEM refers to EGM2008~\cite{copernicus2026dem}.
+The Copernicus DEM is also a surface model: its heights include
+buildings and vegetation, not only bare ground~\cite{copernicus2026dem}.
+Near the Eiffel Tower, EGM2008 gives $N \approx 44.6$\,m.  The ground at
+the tower's base is about 35\,m above mean sea level, so its
+ellipsoidal height is about $35 + 44.6 \approx 80$\,m.  We use this
+value for the ENU origin in Section~\ref{sec:enu}, and the 330\,m tower
+on top of it gives the 410\,m of the ECEF example below.
+
+\subsection{From Geodetic to ECEF Coordinates}
+\label{sec:ecef}
+ 
+The standard human-readable representation of a location is
+\textbf{geodetic coordinates}: latitude $\phi \in [-90^{\circ}, 90^{\circ}]$,
+longitude $\lambda \in [-180^{\circ}, 180^{\circ}]$, and altitude $h$ above the
+ellipsoid surface.  These are intuitive for navigation, but
+geometrically awkward for computation: the ``distance'' between two
+nearby geodetic triples is not simply their Euclidean difference.
+ 
+\textbf{Analogy: The Street Address vs.\ the GPS Beacon.}
+Imagine two friends arranging to meet in a city.  One says their
+address is ``37.7749°N, 122.4194°W'', a geodetic coordinate.  That
+is useful for a human who knows the city, but if you hand it to a
+robot and ask ``how far is that from the Eiffel Tower?'', the robot
+must first understand the curved surface of the Earth before it can
+compute the answer.  Now imagine instead that each friend carries a
+GPS beacon that reports their position as a triple
+$(X, Y, Z)$ measured from Earth's center in meters.  The robot can
+immediately compute the Euclidean distance $\sqrt{(\Delta X)^2 +
+(\Delta Y)^2 + (\Delta Z)^2}$ without any knowledge of latitude or
+longitude conventions.  The beacon system is the ECEF coordinate frame.
+ 
+In \textbf{Earth-Centered, Earth-Fixed (ECEF)} coordinates, the
+origin is at Earth's center of mass, the $Z$-axis points toward the
+North Pole, the $X$-axis points toward the intersection of the prime
+meridian and the equatorial plane, and $Y$ completes the right-handed
+system~\cite{nima2000wgs84}.  Every point near Earth's surface maps
+to a unique $(X, Y, Z) \in \mathbb{R}^3$ measured in meters.
+ 
+The transformation from geodetic $(\phi, \lambda, h)$ to ECEF $(X, Y, Z)$
+requires one key intermediate quantity: the \textbf{prime vertical radius of
+curvature}, denoted as $N(\phi)$. Geometrically, $N(\phi)$ denotes the distance along the outward normal from the $Z$-axis to the ellipsoid surface.
+ 
+\begin{equation}
+  N(\phi) = \frac{a}{\sqrt{1 - e^2 \sin^2\!\phi}}
+  \label{eq:prime_vertical}
+\end{equation}
+ 
+To understand this geometrically, we can look to the concept of an
+\textbf{osculating circle}: a circle that perfectly matches the curvature of a
+curve at a specific point. Imagine standing at latitude $\phi$ and fitting a
+giant ``hula hoop'' around the Earth such that it perfectly traces the
+East--West curvature beneath your feet. The radius of this perfectly fitting
+hoop is $N(\phi)$.
+ 
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.75\textwidth]{images/N_phi_illustration.png}
+  \caption{%
+    Geometric interpretation of the prime vertical radius of curvature
+    $N(\phi)$ shown in a meridian cross-section of the WGS\,84 oblate
+    spheroid (flattening exaggerated for clarity).
+    The surface normal at point $P$ (red line) does not pass through
+    Earth's centre; instead it intersects the polar $Z$-axis at point
+    $F$ below the equator.
+    The quantity $N(\phi) = |PF|$ is the length of this normal segment
+    from $P$ to $F$.
+    The geodetic latitude $\phi$ (orange arc) is the angle between the
+    equatorial plane and the surface normal, and is larger in magnitude
+    than the geocentric latitude $\phi'$ (grey dashed arc) everywhere
+    except at the equator and the poles, where the two are equal;
+    $\phi'$ is the angle
+    between the equatorial plane and the line from Earth's centre to $P$.
+    The divergence between $\phi$ and $\phi'$ is a direct consequence of
+    the ellipsoidal shape, and is corrected by the factor $(1-e^2)$ in
+    the $Z$-component of the geodetic-to-ECEF transformation
+    (Equation~\ref{eq:ecef}).
+  }
+  \label{fig:N_phi}
+\end{figure}
+ 
+This helps explain the behavior of $N$ at the extremes:
+\begin{itemize}
+    \item \textbf{At the Equator ($\phi = 0^\circ$):} Here $\sin\phi = 0$, so
+    $N(0) = a$. The osculating circle is the equator itself.
+    \item \textbf{At the Poles ($\phi = \pm 90^\circ$):} Here $\sin\phi = \pm 1$.
+    The radius becomes $N(\pm 90^\circ) = a / \sqrt{1-e^2} = a^2/b \approx
+    6{,}400$ km. Note that this is \emph{larger} than the equatorial radius.
+    This is counter-intuitive but geometrically consistent: because the pole is
+    the ``flattest'' part of the ellipsoid, the osculating circle (the hula hoop)
+    must be very large to match that gentle curve.
+\end{itemize}
+ 
+With $N(\phi)$ defined, the full ECEF transformation is:
+
+\begin{equation}
+  \begin{aligned}
+    X &= \bigl(N(\phi) + h\bigr)\cos\phi\cos\lambda \\
+    Y &= \bigl(N(\phi) + h\bigr)\cos\phi\sin\lambda \\
+    Z &= \bigl(N(\phi)(1 - e^2) + h\bigr)\sin\phi
+  \end{aligned}
+  \label{eq:ecef}
+\end{equation}
+
+The factor $(1 - e^2)$ in the $Z$ equation deserves explanation.
+On a perfect sphere, geodetic latitude (angle from equatorial plane
+to the \emph{surface normal}) and geocentric latitude (angle from
+equatorial plane to the \emph{line from Earth's center}) would be
+equal.  On the oblate spheroid, the surface normal at most latitudes
+does \emph{not} point toward Earth's center: it is slightly steeper
+than the line to the center, and extended inward it crosses the polar
+axis on the far side of the equatorial plane (point $F$ in
+Figure~\ref{fig:N_phi}).  The factor $(1-e^2)$ corrects for this tilt,
+ensuring the $Z$ coordinate correctly places the point relative to
+Earth's actual center of mass rather than the axis of the surface
+normal.  The error in $Z$ from omitting this correction is
+$N e^2 \sin\phi$, which reaches $\approx$43 km at the poles:
+catastrophic for any precision mapping application.
+
+\paragraph{Worked Example.}
+
+To make the transformation concrete, we convert the geodetic
+coordinates of the Eiffel Tower in Paris to ECEF.  Its approximate
+geodetic position is:
+\[
+  \phi = 48.8584^\circ\text{N}, \quad
+  \lambda = 2.2945^\circ\text{E}, \quad
+  h = 410\ \text{m}
+\]
+for the tip of the tower.  The height $h$ is the ellipsoidal height of
+Section~\ref{sec:heights}, not the height above sea level: the tower
+is 330 m tall to its tip, and the ground at its base has an
+ellipsoidal height of about 80 m (35 m above mean sea level plus a
+geoid height of 45 m).  GPS receivers report this ellipsoidal height.  Converting angles to
+radians:
+\[
+  \phi = 48.8584 \times \frac{\pi}{180} = 0.85274\ \text{rad}, \qquad
+  \lambda = 2.2945 \times \frac{\pi}{180} = 0.04005\ \text{rad}.
+\]
+Step 1: compute the prime vertical radius of curvature
+(Equation~\ref{eq:prime_vertical}) using $e^2 = 0.00669438$:
+\[
+  N(\phi) = \frac{6{,}378{,}137.0}{\sqrt{1 - 0.00669438 \times \sin^2(0.85274)}}
+           = \frac{6{,}378{,}137.0}{\sqrt{1 - 0.00669438 \times 0.56714}}
+           \approx 6{,}390{,}279\ \text{m}.
+\]
+Step 2: evaluate Equation~\eqref{eq:ecef}:
+\begin{align*}
+  X &= (6{,}390{,}279 + 410)\times\cos(0.85274)\times\cos(0.04005) \\
+    &\approx 6{,}390{,}689 \times 0.65792 \times 0.99920
+     \approx\ \ \phantom{-}4{,}201{,}205\ \text{m} \\[4pt]
+  Y &= (6{,}390{,}279 + 410)\times\cos(0.85274)\times\sin(0.04005) \\
+    &\approx 6{,}390{,}689 \times 0.65792 \times 0.04004
+     \approx\ \ \phantom{-}\ \ 168{,}334\ \text{m} \\[4pt]
+  Z &= \bigl(6{,}390{,}279\times(1 - 0.00669438) + 410\bigr)\times\sin(0.85274) \\
+    &\approx (6{,}347{,}500 + 410)\times 0.75309
+     \approx\ \ \phantom{-}4{,}780{,}522\ \text{m}.
+\end{align*}
+The resulting ECEF triple
+$(X, Y, Z) \approx (4{,}201{,}205,\ 168{,}334,\ 4{,}780{,}522)$ meters
+locates the tip of the Eiffel Tower as a point in a 3D Cartesian
+space whose origin is Earth's center of mass: a representation that
+carries no ambiguity about poles, date-line seams, or ellipsoidal
+corrections, and whose Euclidean distance to any other ECEF point is
+immediately computable without further geodetic machinery.
+
+ 
+\textbf{Why ECEF Eliminates Seams.}
+On any 2-D map, the date line (180° longitude) creates a
+``seam'': a point at 179.9°E and a point at 179.9°W are
+physically 0.2° apart, but their geodetic $\lambda$ values differ
+by 359.8°.  Naive neural models trained on projected tiles would see
+these two points as nearly opposites.  In ECEF, both points map to
+nearly identical $(X, Y, Z)$ values: the seam simply does not exist.
+Similarly, the geographic North and South Poles, which are single
+points in physical space but degenerate lines in geodetic coordinates
+(all longitudes map to the same pole), are ordinary unique points in
+ECEF.  Operating globally in ECEF is the prerequisite for a
+distortion-free, seam-free foundational model.
+ 
+\subsection{The Local ENU Frame: Vehicle-Centric Inference}
+\label{sec:enu}
+ 
+ECEF is the right frame for global pre-training, but it is awkward
+for local inference.  When a self-driving car's motion planner needs
+to know ``how far to the left is the lane boundary?'', it thinks
+in terms of distances that are meaningful from the vehicle's
+perspective: East, North, Up.
+ 
+\textbf{Analogy: Global vs.\ Local Maps.}
+Imagine a hiker carrying both a world atlas and a local trail map.
+The atlas (ECEF) tells her how every trail connects globally.
+The local trail map (ENU) tells her which direction to turn at the
+next fork, with ``up the hill'' clearly marked.  Pre-training uses
+the atlas; on-vehicle inference uses the local map.
+ 
+Given a reference point on Earth's surface with geodetic coordinates
+$(\phi_0, \lambda_0, h_0)$, typically the vehicle's current
+GPS position, the \textbf{East-North-Up (ENU)} frame~\cite{nima2000wgs84}
+defines a local right-handed Cartesian system where $\hat{e}$ points
+east (tangent to the ellipsoid, perpendicular to north), $\hat{n}$
+points north (along the meridian, tangent to the ellipsoid), and
+$\hat{u}$ points up (outward normal to the ellipsoid surface).
+ 
+To convert any nearby ECEF point $\mathbf{X}$ to ENU relative to the
+reference origin $\mathbf{X}_0$, we first compute the ECEF displacement
+$\Delta\mathbf{X} = \mathbf{X} - \mathbf{X}_0$ and then rotate it
+using:
+
+\begin{equation}
+  \mathbf{R}_{\text{ENU}}(\phi_0, \lambda_0) =
+  \begin{bmatrix}
+    -\sin\lambda_0            &  \cos\lambda_0            &  0          \\
+    -\sin\phi_0\cos\lambda_0  & -\sin\phi_0\sin\lambda_0  &  \cos\phi_0 \\
+     \cos\phi_0\cos\lambda_0  &  \cos\phi_0\sin\lambda_0  &  \sin\phi_0
+  \end{bmatrix}
+  \label{eq:enu_rotation}
+\end{equation}
+
+\begin{equation}
+  \mathbf{x}_{\text{ENU}} = \mathbf{R}_{\text{ENU}}(\phi_0,\lambda_0)
+    \,\bigl(\mathbf{X}_{\text{ECEF}} - \mathbf{X}_{\text{ECEF},0}\bigr)
+  \label{eq:enu_transform}
+\end{equation}
+
+The three rows of $\mathbf{R}_{\text{ENU}}$ are the unit vectors in
+the ECEF frame that point East, North, and Up at the reference
+location, respectively.  To verify: at the prime meridian equator
+($\phi_0 = 0, \lambda_0 = 0$), the matrix reduces to a permutation
+of axes, and the East direction is the $+Y$ ECEF axis, the North
+direction is the $+Z$ ECEF axis, and the Up direction is the $+X$
+ECEF axis, consistent with what a person standing at
+$(0^\circ, 0^\circ)$ on Earth's surface would observe.
+
+\paragraph{Worked Example.}
+
+We continue with the Eiffel Tower example from the previous section.
+Suppose a self-driving vehicle is parked at the base of the tower
+at ground level, which we take as the ENU reference origin.  Its
+ellipsoidal height is the 35 m ground elevation plus the 45 m geoid
+height:
+\[
+  \phi_0 = 48.8584^\circ\text{N},\quad
+  \lambda_0 = 2.2945^\circ\text{E},\quad
+  h_0 = 80\ \text{m}
+\]
+whose ECEF coordinates (computed via Equation~\ref{eq:ecef}) are
+approximately:
+\[
+  \mathbf{X}_0 \approx
+  (4{,}200{,}988,\ 168{,}325,\ 4{,}780{,}273)\ \text{m}.
+\]
+The vehicle's LiDAR has detected a road sign located 50 m due East
+and 3 m above ground level.  In the ENU frame this is simply
+$(e, n, u) = (50, 0, 3)$ m.  But what is its ECEF position, and
+how do we verify the ENU transform recovers those numbers?
+
+Step 1: evaluate the rotation matrix at the reference location.
+As before, $\phi_0 = 0.85274$ rad and
+$\lambda_0 = 0.04005$ rad.  The key trigonometric values are:
+\[
+  \sin\lambda_0 = 0.04004,\quad \cos\lambda_0 = 0.99920,\quad
+  \sin\phi_0    = 0.75309,\quad \cos\phi_0    = 0.65792.
+\]
+Substituting into Equation~\eqref{eq:enu_rotation}:
+\[
+  \mathbf{R}_{\text{ENU}} =
+  \begin{bmatrix}
+    -0.04004 &  0.99920 &  0.00000 \\
+    -0.75248 & -0.03015 &  0.65792 \\
+     0.65739 &  0.02634 &  0.75309
+  \end{bmatrix}.
+\]
+
+Step 2: compute the ECEF position of the road sign.  A point
+50 m due East and 3 m above the reference origin in ENU corresponds
+to a displacement $\Delta\mathbf{X}$ in ECEF obtained by applying
+$\mathbf{R}_{\text{ENU}}^T$ (the inverse rotation, since
+$\mathbf{R}_{\text{ENU}}$ is orthogonal):
+\[
+\begin{aligned}
+  \Delta\mathbf{X} &= \mathbf{R}_{\text{ENU}}^T
+  \begin{bmatrix}50\\0\\3\end{bmatrix}
+  =
+  \begin{bmatrix}
+    -0.04004\times50 + (-0.75248)\times0 + 0.65739\times3 \\
+     0.99920\times50 + (-0.03015)\times0 + 0.02634\times3 \\
+     0.00000\times50 +  0.65792\times0  + 0.75309\times3
+  \end{bmatrix} \\[4pt]
+  &\approx
+  \begin{bmatrix}
+    -2.00 + 0 + 1.97 \\
+    49.96 + 0 + 0.08 \\
+     0    + 0 + 2.26
+  \end{bmatrix}
+  \approx
+  \begin{bmatrix}
+    -0.03 \\ 50.04 \\ 2.26
+  \end{bmatrix}\ \text{m}.
+\end{aligned}
+\]
+So the sign's ECEF position is approximately
+$\mathbf{X}_{\text{sign}} = \mathbf{X}_0 + \Delta\mathbf{X}
+\approx (4{,}200{,}988,\ 168{,}375,\ 4{,}780{,}276)$ m.
+
+Step 3: verify by applying Equation~\eqref{eq:enu_transform} to
+recover the original ENU coordinates:
+\[
+  \mathbf{x}_{\text{ENU}}
+  = \mathbf{R}_{\text{ENU}}\,\Delta\mathbf{X}
+  = \begin{bmatrix}
+    -0.04004\times(-0.03) + 0.99920\times50.04 + 0.00000\times2.26 \\
+    -0.75248\times(-0.03) + (-0.03015)\times50.04 + 0.65792\times2.26 \\
+     0.65739\times(-0.03) + 0.02634\times50.04 + 0.75309\times2.26
+  \end{bmatrix}
+  \approx
+  \begin{bmatrix}50.00 \\ 0.00 \\ 3.00\end{bmatrix}\ \text{m},
+\]
+recovering $(e, n, u) = (50, 0, 3)$ m as expected.  The small
+residuals are rounding errors from the intermediate approximations.
+This round-trip confirms that the ENU frame is a true local Cartesian
+coordinate system centered on the vehicle: distances in meters,
+axes aligned to East, North, and Up, and immediately interpretable
+by the motion planner without any further geodetic conversion.
+
+ 
+\textbf{Architectural Implication.}  During pre-training, the model
+ingests data tiles in ECEF coordinates for global consistency.
+During inference deployment on a vehicle, each input tile is
+first rotated to the vehicle's ENU frame via
+Equation~\eqref{eq:enu_transform}.  The model's output geometry
+predictions (lane polyline waypoints, sign positions) are also in
+ENU, directly consumable by the motion planner. 
+ 
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{images/coordinate_frames.png}
+  \caption{The three coordinate frames used in a geo-spatial model
+    pipeline.
+    \emph{(A)} Geodetic $(\phi,\lambda,h)$: human-readable but
+    curved: a step of $1^\circ$ in longitude spans 111 km on the
+    equator but only about 73 km at Paris, while a step of $1^\circ$
+    in latitude is about 111 km everywhere.
+    \emph{(B)} ECEF $(X,Y,Z)$: global Cartesian frame anchored at
+    Earth's center, used during model pre-training.  Seams and
+    pole singularities do not exist.
+    \emph{(C)} ENU $(e,n,u)$: local Cartesian frame tangent to
+    the ellipsoid at the vehicle's current position, used during
+    on-vehicle inference.}
+  \label{fig:coordinate_frames}
+\end{figure}
+
+\subsection{From Raw Sensors to the Geodetic Frame}
+\label{sec:sensor_georef}
+% ------------------------------------------------------------------
+ 
+Sections~\ref{sec:ecef} and~\ref{sec:enu} established the mathematical
+machinery for working with points on the WGS~84 spheroid: the
+geodetic-to-ECEF transformation (Equations~\ref{eq:prime_vertical}
+and~\ref{eq:ecef}) places any surface location into a globally
+consistent Cartesian frame, and the ENU rotation
+(Equation~\ref{eq:enu_transform}) brings that global frame down to
+the vehicle's local perspective.  What we have not yet addressed is
+the step that precedes all of this: how do raw sensor measurements
+(a grid of pixel intensities from a satellite camera, or a spray of
+laser ranges from a vehicle-mounted LiDAR) become points on the
+spheroid in the first place?  This section answers that question for
+each modality in turn.
+ 
+\paragraph{Satellite Imagery: Orthorectification.}
+ 
+A satellite camera is, at its core, a precisely calibrated pinhole
+camera orbiting the Earth at altitude.  When it captures an image, it
+records a 2D array of pixel intensity values, but those values carry
+no inherent geographic meaning on their own.  What converts them into
+a georeferenced map is knowledge of the satellite's \textbf{pose} at
+the exact moment of capture: its position in ECEF space and the
+direction it is pointing.
+ 
+The satellite continuously tracks its own pose using onboard
+sensors.  A GPS receiver provides absolute ECEF position
+$\mathbf{X}_{\text{sat}} \in \mathbb{R}^3$ with meter-level accuracy.
+\textbf{Star trackers}, cameras that recognize star patterns, give
+the satellite's absolute orientation, and gyroscopes track how it
+rotates between star-tracker fixes.  Together they give the
+satellite's attitude: a rotation matrix
+$\mathbf{R}_{\text{sat}} \in SO(3)$ describing how the camera frame is
+oriented relative to ECEF at every instant.  Together,
+$(\mathbf{X}_{\text{sat}}, \mathbf{R}_{\text{sat}})$ constitute the
+satellite's full rigid-body pose.
+
+\paragraph{The Camera Model: Intrinsics and Extrinsics.}
+\label{sec:camera_model}
+Two matrices connect a 3D point to the pixel where it appears.  The
+\textbf{intrinsic matrix} $\mathbf{K}$ describes the camera's internal
+optics and sensor: how a ray inside the camera maps to a pixel.  The
+\textbf{extrinsic} rotation $\mathbf{R}$ and translation $\mathbf{t}$
+describe where the camera is and which way it points.  Together they
+map a point $\mathbf{X}_W$ in a world frame such as ECEF to its pixel
+$(u, v)$:
+\begin{equation}
+  \lambda
+  \begin{bmatrix} u \\ v \\ 1 \end{bmatrix}
+  =
+  \underbrace{\mathbf{K}}_{\text{intrinsics}}\;
+  \underbrace{\begin{bmatrix} \mathbf{R} & \mathbf{t} \end{bmatrix}}_{\text{extrinsics}}
+  \begin{bmatrix} \mathbf{X}_W \\ 1 \end{bmatrix},
+  \label{eq:camera_projection}
+\end{equation}
+where $\lambda > 0$ is the depth of the point along the camera's
+optical axis.  The extrinsics move the point from world coordinates
+into the camera's own 3D frame; the intrinsics then project it onto
+the pixel grid.
+
+The intrinsic matrix is upper triangular:
+\begin{equation}
+  \mathbf{K} =
+  \begin{bmatrix}
+    f_x & s & c_x \\
+    0 & f_y & c_y \\
+    0 & 0 & 1
+  \end{bmatrix}.
+  \label{eq:intrinsics}
+\end{equation}
+The focal lengths $f_x$ and $f_y$ are in pixels: the focal length in
+metres divided by the pixel pitch.  They set the field of view, and
+increasing them zooms in.  The \textbf{principal point} $(c_x, c_y)$ is
+the pixel where the optical axis meets the sensor, usually near the
+image centre; it moves the origin of the pixel coordinates from the
+optical axis to the top-left corner of the image.  The skew $s$ allows
+for sensor axes that are not perpendicular, and is zero for almost all
+modern cameras~\cite{hartley2003multiple}.  $\mathbf{K}$ depends only on
+the camera hardware: it stays the same wherever the camera is moved or
+pointed.
+
+The rotation $\mathbf{R}$ belongs to $SO(3)$: its rows and columns are
+orthonormal ($\mathbf{R}^\top \mathbf{R} = \mathbf{I}$) and
+$\det \mathbf{R} = +1$, so it rotates without reflecting.  It turns
+world axes into camera axes: $x_c$ to the right, $y_c$ down, and $z_c$
+forward along the line of sight.  With $\mathbf{C}$ the position of the
+camera centre in the world frame (for a satellite,
+$\mathbf{X}_{\text{sat}}$), a world point moves into the camera frame as
+\begin{equation}
+  \mathbf{X}_c = \mathbf{R}\,\mathbf{X}_W + \mathbf{t}
+               = \mathbf{R}\,(\mathbf{X}_W - \mathbf{C}),
+  \qquad \mathbf{t} = -\mathbf{R}\,\mathbf{C}.
+  \label{eq:world_to_camera}
+\end{equation}
+Georeferencing a satellite image runs the other way, from a pixel back
+to a ray.  Undoing $\mathbf{K}$ gives the ray's direction in the camera
+frame, and because $\mathbf{R}$ is orthogonal its inverse is its
+transpose, so
+\begin{equation}
+  \mathbf{d}_{\text{world}} =
+    \mathbf{R}^\top \mathbf{K}^{-1}
+    \begin{bmatrix} u \\ v \\ 1 \end{bmatrix}.
+  \label{eq:backprojection}
+\end{equation}
+The satellite attitude $\mathbf{R}_{\text{sat}}$ above is defined in the
+opposite direction, from camera axes to ECEF, so
+$\mathbf{R}_{\text{sat}} = \mathbf{R}^\top$, and
+Equation~\eqref{eq:backprojection} is the same ray that
+Equation~\eqref{eq:pixel_ray} normalizes below.
+
+Figure~\ref{fig:camera_k_vs_r} shows the difference between the two
+kinds of parameter.  Changing $\mathbf{R}$ turns the camera, so a
+different part of the world enters the image.  Changing $\mathbf{K}$
+leaves the camera where it is and pointing the same way, but zooms or
+shifts the picture it records.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{images/camera_k_vs_r.png}
+  \caption{Extrinsics versus intrinsics, computed with
+    Equation~\eqref{eq:camera_projection} for a camera 1.5\,m above the
+    ground in a scene with a house, a tree and a post.  \emph{Top:} the
+    scene from above, with the camera's field of view shaded.
+    \emph{Bottom:} the image the camera records, with the principal
+    point marked $+$.  \emph{(Left)} Baseline.  \emph{(Center)}
+    Changing $\mathbf{R}$ by turning the camera $25^\circ$ to the right
+    changes which part of the world is in view: the house moves left
+    and the post leaves the image.  \emph{(Right)} Doubling the focal
+    lengths in $\mathbf{K}$ narrows the field of view without moving or
+    turning the camera: the house is magnified about the principal
+    point.}
+  \label{fig:camera_k_vs_r}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.92\textwidth]{images/pinhole_camera_intrinsic.png}
+  \caption{The pinhole camera model and the intrinsic matrix $\mathbf{K}$.
+    \emph{(a) Side view.}  A 3D scene point $P$ is projected through
+    the optical center $O$ (the origin of the camera coordinate
+    frame) onto the image plane, which lies at a perpendicular
+    distance $f$ (the focal length, in metres) from $O$ along the
+    optical axis (dashed line).  The ray from $P$ through $O$
+    continues until it strikes the image plane at pixel $(u, v)$
+    (blue dot).  The \textbf{principal point} $(c_x, c_y)$ (red dot)
+    is where the optical axis pierces the image plane.
+    \emph{(b) Front-on view of the image plane.}  Pixel coordinates
+    $(u, v)$ measure column (rightward) and row (downward) in integer
+    pixel units from the top-left corner $(0, 0)$.  The principal
+    point lies at the image center; $c_x$ and $c_y$ are its column
+    and row offsets in pixels.  The highlighted blue cell shows the
+    pixel $(u, v)$ where the ray from panel~(a) arrives, at the same
+    vertical position in both panels.  The intrinsic matrix
+    $\mathbf{K}$ encodes all four parameters in pixel units: focal
+    lengths $f_x = f \cdot k_u$ and $f_y = f \cdot k_v$ (where
+    $k_u, k_v$ are the horizontal and vertical pixel densities in
+    px/m), and principal point offsets $c_x$ and $c_y$.  Given
+    $\mathbf{K}$, the back-projection of any pixel $(u, v)$ into a
+    ray direction in the camera frame is $\mathbf{K}^{-1}[u,\,v,\,1]^T$
+    (a vector with third component 1, not yet of unit length),
+    which Equation~\eqref{eq:pixel_ray} then rotates into ECEF space
+    via $\mathbf{R}_{\text{sat}}$.}
+  \label{fig:pinhole_camera}
+\end{figure}
+
+Given this pose and the camera's known intrinsic matrix $\mathbf{K}$
+(focal length and pixel dimensions, calibrated on the ground before
+launch), every pixel $(u, v)$ in the image defines a unique ray in
+ECEF space (Figure~\ref{fig:pinhole_camera}).  Normalizing the
+back-projected ray of Equation~\eqref{eq:backprojection} (the same
+camera model is used for vehicle cameras in
+Section~\ref{sec:projection}), the unit ray direction in ECEF is:
+ 
+\begin{equation}
+  \hat{\mathbf{r}}(u,v) =
+    \frac{\mathbf{R}_{\text{sat}}\,\mathbf{K}^{-1}
+    [u,\, v,\, 1]^T}
+    {\bigl\|\mathbf{R}_{\text{sat}}\,\mathbf{K}^{-1}
+    [u,\, v,\, 1]^T\bigr\|}
+  \label{eq:pixel_ray}
+\end{equation}
+ 
+This ray tells us the \emph{direction} from the satellite toward the
+ground feature that created the pixel, but not the \emph{distance} to
+it.  To recover a 3D point, we intersect the ray with a surface model.
+The simplest surface is the bare WGS~84 ellipsoid itself, parameterized
+by Equation~\eqref{eq:ecef}: we solve numerically for the scalar
+$s > 0$ such that the point
+$\mathbf{X}_{\text{sat}} + s\,\hat{\mathbf{r}}(u,v)$ satisfies the
+ellipsoid equation.  The solution is a point in ECEF space, which
+can be inverted back to geodetic coordinates $(\phi, \lambda, h)$
+via standard iterative methods~\cite{bowring1985geodetic}.  When
+terrain relief is significant, the bare ellipsoid is replaced by a
+Digital Elevation Model: the ray is intersected with the DEM surface
+instead, yielding a more accurate ground position at the cost of
+additional computation.  This end-to-end process of assigning a
+geodetic coordinate to every image pixel is called
+\textbf{orthorectification}~\cite{toutin2004geometric}, and its output
+is a georeferenced image in which every pixel is anchored to a precise
+location on the spheroid.
+
+\paragraph{Worked Example: Ray Back-Projection for a Sentinel-2 Overpass of Paris.}
+
+We trace a single pixel from a Sentinel-2A image of the Paris region
+back to its ground location on the WGS~84 ellipsoid, illustrating
+Equation~\eqref{eq:pixel_ray} and the ray--ellipsoid intersection
+with fully numerical values.
+
+\medskip
+\noindent\textbf{Sensor and orbit parameters.}
+
+The Sentinel-2 MultiSpectral Instrument (MSI)~\cite{drusch2012sentinel}
+is a \emph{pushbroom} scanner: rows of detectors, 12 modules side by
+side across a 290 km swath, record one line of the image at a time as
+the satellite moves forward~\cite{eoportal2026sentinel2}.  To keep the
+example simple we model it instead as an ideal frame camera that
+captures a $10{,}980 \times 10{,}980$ pixel image at once; for a single
+pixel near nadir the two models give the same ray.  The 10\,m bands
+have a detector pixel pitch of $7.5\,\mu$m~\cite{eoportal2026sentinel2},
+and we take a focal length of $f = 0.6$\,m.  The resulting focal
+length in pixel units is:
+\[
+  f_x = f_y = \frac{0.6\ \text{m}}{7.5 \times 10^{-6}\ \text{m/px}}
+            = 80{,}000\ \text{px},
+\]
+so that one pixel covers $786\ \text{km} / 80{,}000 \approx 9.8$\,m on
+the ground, matching the 10\,m resolution.  The principal point is at
+the centre of the simplified $10{,}980 \times 10{,}980$ frame, and the
+skew is zero:
+$c_x = c_y = 5{,}490\ \text{px}$.  The intrinsic matrix is therefore:
+\[
+  \mathbf{K} =
+  \begin{bmatrix}
+    80{,}000 & 0        & 5{,}490 \\
+    0        & 80{,}000 & 5{,}490 \\
+    0        & 0        & 1
+  \end{bmatrix}\ \text{(all entries in pixels)}.
+\]
+We consider a descending-node pass at 10:30 local solar time
+(Sentinel-2's nominal overpass time~\cite{drusch2012sentinel}) at
+the moment the satellite is at nadir over the Eiffel Tower location:
+\[
+  \phi_{\text{sat}} = 48.8584^\circ\text{N},\quad
+  \lambda_{\text{sat}} = 2.2945^\circ\text{E},\quad
+  h_{\text{sat}} = 786{,}000\ \text{m}.
+\]
+Applying Equation~\eqref{eq:ecef} gives the satellite's ECEF position:
+\[
+  \mathbf{X}_{\text{sat}}
+  \approx (4{,}717{,}648,\; 189{,}027,\; 5{,}372{,}139)^T\ \text{m}.
+\]
+
+\medskip
+\noindent\textbf{Satellite attitude.}
+
+For a nadir-pointing, south-flying satellite above $(\phi_0,\lambda_0)$,
+the camera frame has its $x$-axis pointing East, $y$-axis pointing
+South (i.e.\ $-$North), and $z$-axis pointing toward nadir
+(i.e.\ $-$Up).  The attitude matrix that maps camera-frame vectors
+to ECEF is:
+\[
+  \mathbf{R}_{\text{sat}}
+  = \mathbf{R}_{\text{ENU}}^T(\phi_0, \lambda_0)\cdot
+  \begin{bmatrix}1&0&0\\0&-1&0\\0&0&-1\end{bmatrix}
+  \approx
+  \begin{bmatrix}
+   -0.0400 & +0.7525 & -0.6574 \\
+   +0.9992 & +0.0302 & -0.0263 \\
+    0.0000 & -0.6579 & -0.7531
+  \end{bmatrix},
+\]
+where $\mathbf{R}_{\text{ENU}}$ uses the Paris values from
+Equation~\eqref{eq:enu_rotation} and the diagonal matrix flips the
+$y$ and $z$ axes to align the optical axis with the nadir direction.
+
+\medskip
+\noindent\textbf{The pixel of interest.}
+
+Consider the pixel $(u, v) = (5{,}523,\; 5{,}518)$ in the Sentinel-2
+image, located 33 columns and 28 rows from the image center.  At
+9.8\,m per pixel this is a ground feature roughly 324\,m east and
+275\,m south of the nadir point.  We now recover its ground location using
+only the pixel coordinates, $\mathbf{K}$, $\mathbf{R}_{\text{sat}}$,
+and $\mathbf{X}_{\text{sat}}$.
+
+\medskip
+\noindent\textbf{Step 1: Apply $\mathbf{K}^{-1}$ to obtain the
+normalized image coordinate.}
+
+\[
+  \mathbf{K}^{-1}
+  \begin{bmatrix} 5{,}523 \\ 5{,}518 \\ 1 \end{bmatrix}
+  =
+  \begin{bmatrix}
+    (5{,}523 - 5{,}490)/80{,}000 \\
+    (5{,}518 - 5{,}490)/80{,}000 \\
+    1
+  \end{bmatrix}
+  =
+  \begin{bmatrix}
+    0.0004125 \\ 0.0003500 \\ 1.0000000
+  \end{bmatrix}.
+\]
+This normalized vector is the direction of the pixel's ray in the
+camera coordinate frame: for every 1\,m of depth along the optical
+axis, the ray is displaced $0.0004125$\,m in the camera $x$-direction
+and $0.00035$\,m in the camera $y$-direction: an off-nadir angle of
+only $5.4 \times 10^{-4}$ rad, consistent with a pixel only 33 columns
+from the image center.
+
+\medskip
+\noindent\textbf{Step 2: Rotate into ECEF via Equation~\eqref{eq:pixel_ray}.}
+
+\[
+  \mathbf{R}_{\text{sat}}
+  \begin{pmatrix} 0.0004125 \\ 0.0003500 \\ 1.0000000 \end{pmatrix}
+  \approx
+  \begin{pmatrix} -0.657148 \\ -0.025918 \\ -0.753316 \end{pmatrix}.
+\]
+This vector already has unit norm to six decimal places, so no
+further normalization is needed.  The ray direction in ECEF is:
+\[
+  \hat{\mathbf{r}}(u,v)
+  = (-0.657148,\; -0.025918,\; -0.753316)^T.
+\]
+We keep six digits here because the ray is multiplied by a distance
+of 786 km in Step~4, so an error of $10^{-4}$ in a component would
+move the ground point by about 80\,m.
+The large negative $Z$-component confirms the ray is directed steeply
+downward toward the Earth's surface, as expected for a near-nadir
+pixel.
+
+\medskip
+\noindent\textbf{Step 3: Ray--ellipsoid intersection.}
+
+We solve for $s > 0$ such that
+$\mathbf{X}_{\text{sat}} + s\,\hat{\mathbf{r}}$ lies on the WGS~84
+ellipsoid:
+\[
+  \frac{(X_{\text{sat}} + s\,\hat{r}_X)^2
+      + (Y_{\text{sat}} + s\,\hat{r}_Y)^2}{a^2}
+  + \frac{(Z_{\text{sat}} + s\,\hat{r}_Z)^2}{b^2}
+  = 1.
+\]
+Expanding yields the quadratic $As^2 + Bs + C = 0$ with:
+\begin{align*}
+  A &= \frac{\hat{r}_X^2 + \hat{r}_Y^2}{a^2}
+       + \frac{\hat{r}_Z^2}{b^2}
+     \approx 2.468 \times 10^{-14}, \\[4pt]
+  B &= \frac{2(X_{\text{sat}}\hat{r}_X
+              + Y_{\text{sat}}\hat{r}_Y)}{a^2}
+       + \frac{2\,Z_{\text{sat}}\hat{r}_Z}{b^2}
+     \approx -3.530 \times 10^{-7}, \\[4pt]
+  C &= \frac{X_{\text{sat}}^2 + Y_{\text{sat}}^2}{a^2}
+       + \frac{Z_{\text{sat}}^2}{b^2} - 1
+     \approx 0.2622.
+\end{align*}
+The discriminant $\sqrt{B^2 - 4AC} \approx 3.142 \times 10^{-7}$,
+giving the near-surface root:
+\[
+  s = \frac{-B - \sqrt{B^2 - 4AC}}{2A}
+    \approx \frac{3.530 \times 10^{-7} - 3.142 \times 10^{-7}}
+                 {4.936 \times 10^{-14}}
+    \approx 786{,}000\ \text{m}.
+\]
+The result $s \approx 786{,}000$\,m equals the orbital altitude, a
+reassuring sanity check: for a pixel this close to nadir, on a
+satellite directly overhead, the ray travel distance to the ellipsoid
+surface must be almost exactly the orbital altitude.
+
+\medskip
+\noindent\textbf{Step 4: Recover the ground point.}
+
+\[
+  \mathbf{X}_{\text{ground}}
+  = \mathbf{X}_{\text{sat}} + s\,\hat{\mathbf{r}}
+  \approx
+  \begin{pmatrix}
+    4{,}717{,}648 + 786{,}000 \times (-0.657148) \\
+    189{,}027     + 786{,}000 \times (-0.025918)  \\
+    5{,}372{,}139 + 786{,}000 \times (-0.753316)
+  \end{pmatrix}
+  \approx
+  \begin{pmatrix}
+    4{,}201{,}130 \\ 168{,}655 \\ 4{,}780{,}032
+  \end{pmatrix}\ \text{m}.
+\]
+Inverting to geodetic coordinates via the iterative
+method of~\cite{bowring1985geodetic}:
+\[
+  \phi   = 48.8559^\circ\text{N},\quad
+  \lambda = 2.2989^\circ\text{E},\quad
+  h       \approx 0\ \text{m}.
+\]
+
+\medskip
+\noindent\textbf{Interpreting the result.}
+
+The recovered position ($48.8559^\circ$N, $2.2989^\circ$E) lies
+324\,m east and 275\,m south of the Eiffel Tower base
+($48.8584^\circ$N, $2.2945^\circ$E), exactly where we expected:
+that is where the chosen pixel looks, 33 columns and 28 rows from
+the image center.  The recovered height is $h \approx 0$\,m by
+construction, because we intersected the ray with the bare
+ellipsoid.  The real ground there is about 80\,m above the
+ellipsoid, so the true ground point lies slightly farther back along
+the ray.  The resulting horizontal error is the terrain height times
+the tangent of the off-nadir angle: here
+$80 \times 5.4 \times 10^{-4} \approx 4$\,cm, negligible.  Near the
+edge of the 290\,km swath the off-nadir angle reaches about
+$10^\circ$~\cite{eoportal2026sentinel2}, and the same 80\,m of terrain
+displaces the ground point by about 15\,m, more than a pixel.
+Replacing the bare ellipsoid with a Digital Elevation Model in the
+intersection step, as described in the paragraph above, removes this
+displacement.  This is precisely the
+correction that transforms a raw satellite image into a fully
+orthorectified GeoTIFF ready for GFM pre-training.
+
+% ------------------------------------------------------------------
+% Paragraph to insert after the orthorectification paragraph
+% ------------------------------------------------------------------
+\paragraph{Storage and Organization at Scale.}
+A single orthorectified satellite image covering a
+$100 \times 100$ km tile at 10 m resolution contains $10^8$ pixels,
+each tagged with a geodetic coordinate.  The standard file format for
+storing such data is the \textbf{GeoTIFF}~\cite{ritter1995geotiff}: a
+TIFF image file extended with embedded georeferencing metadata that
+encodes the mapping from pixel coordinates $(u, v)$ to map
+coordinates in a stated coordinate reference system: geodetic
+$(\phi, \lambda)$, or a projected system such as UTM. The pixel intensities themselves are
+stored unchanged; the coordinate metadata is layered on top, making a
+GeoTIFF self-describing: any GIS tool or geospatial library can open
+the file and immediately know where on Earth each pixel lies.
+Several large open-access archives provide georeferenced satellite
+imagery and are widely used in geospatial machine learning research.
+The European Union's \textbf{Copernicus programme}, implemented with
+the European Space Agency~\cite{drusch2012sentinel,eoportal2026sentinel2},
+provides multispectral imagery from the
+Sentinel-2 satellite constellation at 10 m ground resolution, with
+global coverage refreshed every five days and all data freely
+accessible via the Copernicus Data Space Ecosystem.  The
+\textbf{Landsat} archive maintained jointly by NASA and the
+USGS~\cite{wulder2022landsat} extends back to 1972, providing a
+50-year record of multispectral imagery, from about 80 m resolution
+for the first satellites~\cite{usgs2026landsat1} to 15--30 m for later
+ones, that is invaluable for temporal change detection tasks.
+\textbf{OpenAerialMap}~\cite{openaerialmap2015} aggregates
+open-licensed aerial and satellite imagery contributed by governments,
+NGOs, and the humanitarian mapping community, often at sub-meter
+resolution for areas of particular interest.  Together, these archives
+provide the raw georeferenced imagery from which the GFM's
+pre-training tiles are constructed: the geodetic coordinates of each
+tile are mapped to the unit sphere with
+Equation~\eqref{eq:ecef_to_sphere} before being assigned
+to spatial tokens as described in Section~\ref{sec:s2}.
+
+ 
+\paragraph{LiDAR Point Clouds: Direct Georeferencing.}
+
+A LiDAR sensor operates on a fundamentally different physical
+principle.  It fires rapid pulses of laser light in known directions
+and measures the \textbf{time of flight} of each pulse: the elapsed
+time between emission and the detection of the return echo from a
+surface.  Multiplying half the round-trip time by the speed of light
+gives the \textbf{range} $\rho$ to the reflecting surface along that
+beam direction.  Combined with the known azimuth and elevation angle
+$(\alpha, \beta)$ of the beam at the moment of firing, this yields a
+3D point in the sensor's own \textbf{local frame}:
+
+\begin{equation}
+  \mathbf{p}_{\text{sensor}} =
+    \rho \begin{bmatrix}
+      \cos\beta\cos\alpha \\
+      \cos\beta\sin\alpha \\
+      \sin\beta
+    \end{bmatrix}
+  \label{eq:lidar_return}
+\end{equation}
+
+This point is expressed in a coordinate frame centered on the LiDAR
+sensor itself, with axes aligned to the sensor's housing.  It carries
+no information about where the sensor is on Earth.  To place it on the
+spheroid, we must know the platform's full pose at the exact instant
+the pulse was fired.
+
+LiDAR data for geo-spatial applications is collected from two
+complementary platform types, each suited to a different scale and
+resolution requirement.  \textbf{Ground vehicles} (specialized
+mapping cars or vans equipped with roof-mounted LiDAR arrays) drive
+every road of interest and collect point clouds at very high density
+and close range ($<$100 m).  At this range, individual lane markings,
+curb edges, and sign faces are clearly resolved, making ground-vehicle
+LiDAR the primary source for HD map production.
+\textbf{Aircraft and drones} carry LiDAR sensors at altitudes of
+hundreds to thousands of meters, trading point density for areal
+coverage: a single flight line can survey a corridor hundreds of
+kilometers long, making airborne LiDAR the standard tool for terrain
+elevation models, building height extraction, and base map production
+over large regions.  Both platform types use the same georeferencing
+principle; only the scale and density of the resulting point cloud
+differ.
+
+A tightly coupled \textbf{GPS/IMU system} mounted on the platform
+provides the pose at every pulse timestamp.  The GPS gives the
+platform's ECEF position $\mathbf{X}_{\text{plat}}(t)$ as a function
+of time, and the IMU, integrated and corrected by the GPS fixes to
+prevent drift, gives the platform's orientation as a time-varying
+rotation matrix $\mathbf{R}_{\text{plat}}(t) \in SO(3)$.  An
+additional fixed \textbf{extrinsic calibration} transform
+$(\mathbf{R}_{\text{ext}}, \mathbf{t}_{\text{ext}})$ relates the
+LiDAR sensor frame to the platform body frame; this is measured once
+in a calibration procedure before deployment.  The full
+georeferencing chain for a LiDAR return at time $t$ is then:
+
+\begin{equation}
+  \mathbf{X}_{\text{ECEF}} =
+    \mathbf{R}_{\text{plat}}(t)\,
+    \bigl(\mathbf{R}_{\text{ext}}\,
+    \mathbf{p}_{\text{sensor}} + \mathbf{t}_{\text{ext}}\bigr)
+    + \mathbf{X}_{\text{plat}}(t)
+  \label{eq:lidar_georef}
+\end{equation}
+
+This two-stage chain (sensor frame to platform body frame, then
+platform body frame to ECEF) places every LiDAR return directly on
+the WGS~84 spheroid.  Importantly, the raw time-of-flight
+measurements are almost never stored permanently; the sensor firmware
+computes the range $\rho$ onboard, and the GPS/IMU georeferencing is
+applied during a post-processing step immediately after data
+collection.  The industry-standard archive format is
+\textbf{LAS}~\cite{asprs2019las} (or its compressed variant
+\textbf{LAZ}), which stores each point as a georeferenced record
+containing its ECEF or projected Cartesian coordinates, reflected
+intensity, return number (for multi-return sensors that record
+multiple echoes per pulse), and acquisition timestamp.  By the time
+LiDAR data enters the GFM pre-training pipeline, it is already
+georeferenced: the pipeline reads LAS/LAZ files and, if the stored
+coordinate system is not already ECEF, applies a single coordinate
+conversion to bring all points into the common ECEF frame.  (From
+geodetic coordinates this is Equation~\eqref{eq:ecef}; from a
+projected system such as UTM it is a nonlinear map, not a rigid
+transformation.)  Once in ECEF, any subset of points
+can be immediately rotated into the local ENU frame via
+Equation~\eqref{eq:enu_transform}, making them directly consumable
+by the motion planner as described in Section~\ref{sec:enu}.
+
+ 
+\paragraph{Convergence in ECEF.}
+
+Both pipelines (satellite orthorectification and LiDAR direct
+georeferencing) deposit their outputs into the same ECEF coordinate
+space.  This convergence is not a coincidence of convention; it is the
+physical consequence of both sensors being georeferenced against the
+same WGS~84 spheroid through the same prime vertical radius of
+curvature $N(\phi)$ (Equation~\ref{eq:prime_vertical}).  A satellite
+image pixel at $(\phi, \lambda, h)$ and a LiDAR return at the same
+$(\phi, \lambda, h)$ are observations of the same physical point on the
+Earth's surface, arrived at by completely different measurement
+principles.  Expressing both in ECEF makes this correspondence
+explicit and exact, with no map-projection distortion and no seam
+artifacts.  This is the deep reason why ECEF is the right pre-training
+frame for the Geo-spatial Foundational Model: it is the coordinate
+system in which raw sensor data from satellites and ground vehicles
+becomes commensurate.
+
+With the coordinate foundations in place, we can now be precise about
+what the Geo-spatial Foundational Model is actually being asked to
+produce.  Base Maps and HD Maps are not abstract targets; they are
+concrete data structures with well-defined mathematical representations,
+and those representations make direct use of the ECEF and ENU frames
+developed in this section.  We examine each in turn.
+
+% ------------------------------------------------------------------
+\section{Data Representations for Base Maps and HD Maps}
+\label{sec:representations}
+% ------------------------------------------------------------------
+
+A Base Map and an HD Map differ not only in resolution but in the
+fundamental mathematical objects used to represent them.  Understanding
+these representations precisely is essential before we can design a
+model architecture capable of producing them: the choice of output
+representation directly shapes the tokenization strategy of
+Section~\ref{sec:tokenization_spatial}, the fusion mechanism of
+Section~\ref{sec:fusion}, and the learning objectives of
+Section~\ref{sec:pretraining_objectives}.
+
+% ------------------------------------------------------------------
+\subsection{Base Map Representation}
+% ------------------------------------------------------------------
+
+A Base Map is organized as a collection of \textbf{overlapping
+geometric layers}, each encoding a different category of real-world
+feature.  The three primary layer types are:
+
+\begin{itemize}
+  \item \textbf{Road network graph.}  The road network is represented
+    as a directed graph $\mathcal{G} = (\mathcal{V}, \mathcal{E})$,
+    where each node $v \in \mathcal{V}$ is a geodetic point (an
+    intersection or road endpoint) stored as a triple
+    $(\phi, \lambda, h)$ in WGS~84 coordinates, and each directed edge
+    $e = (v_i, v_j) \in \mathcal{E}$ is a road segment connecting two
+    nodes.  Every edge carries a set of scalar and categorical
+    attributes: road class (motorway, arterial, residential), number
+    of lanes, speed limit, surface type, and one-way flag.
+    Geometrically, each edge is a \textbf{polyline}: an ordered
+    sequence of geodetic waypoints $\{(\phi_k, \lambda_k)\}_{k=1}^{K}$
+    that traces the center-line of the road between its two endpoint
+    nodes.  A continent-scale base map may contain hundreds of millions
+    of such edges.
+
+  \item \textbf{Polygon layers.}  Non-linear features (building
+    footprints, land use zones, bodies of water, administrative
+    boundaries) are represented as \textbf{closed polygons} in
+    geodetic coordinates.  Each polygon $\mathcal{P} =
+    \{(\phi_k, \lambda_k)\}_{k=1}^{K}$ (with $(\phi_K, \lambda_K) =
+    (\phi_1, \lambda_1)$) is tagged with a semantic category and
+    optional scalar attributes (building height, land use class).
+
+  \item \textbf{Elevation raster.}  Terrain height is stored as a
+    \textbf{Digital Elevation Model (DEM)}: a regular grid of scalar
+    elevation values $h(\phi, \lambda)$ sampled at a fixed angular
+    resolution (typically 1 arc-second $\approx$ 30 m at the equator
+    for global products).  The DEM is distinct from the vector layers
+    above (it is a raster, not a graph) and is used to resolve the
+    3D position of road and polygon features.  Most global DEMs give
+    heights above the geoid (mean sea level), so converting them to
+    ellipsoidal heights adds the geoid height, as in
+    Section~\ref{sec:ecef}.
+\end{itemize}
+
+As a concrete illustration, consider the OpenStreetMap
+(OSM)~\cite{haklay2008openstreetmap} data model, which is widely used
+in research and industry.  OSM represents the world as a set of
+\emph{nodes}, \emph{ways}, and \emph{relations}, each carrying a
+flexible set of key-value \emph{tags} that encode semantic attributes.
+A \textbf{node} is a geodetic point stored directly as WGS~84
+latitude and longitude, with a unique integer identifier.  (The
+identifiers in the examples below are made up for illustration; real
+OSM identifiers are assigned by the database.)
+
+\begin{verbatim}
+<node id="1001" lat="48.8584700" lon="2.2944600">
+  <tag k="name"    v="Eiffel Tower"/>
+  <tag k="tourism" v="attraction"/>
+</node>
+\end{verbatim}
+
+\noindent This node locates the Eiffel Tower at geodetic coordinates
+$(\phi, \lambda) = (48.8584700^\circ\,\text{N},\;
+2.2944600^\circ\,\text{E})$, the same location used as the running
+example throughout Section~\ref{sec:geodetic}.  Its ECEF position
+$(X, Y, Z) \approx (4{,}201{,}205,\; 168{,}334,\; 4{,}780{,}522)$\,m
+for the tip of the tower was computed in Section~\ref{sec:ecef}; the OSM node stores only
+the geodetic coordinates, from which ECEF can be recovered on demand
+via Equation~\eqref{eq:prime_vertical}--\eqref{eq:ecef}.
+
+\noindent A \textbf{way} is an ordered sequence of node references
+forming either an open polyline (a road segment) or a closed polygon
+(a building footprint):
+
+\begin{verbatim}
+<way id="2001">
+  <nd ref="1001"/>
+  <nd ref="1002"/>
+  <nd ref="1003"/>
+  <tag k="highway"  v="motorway"/>
+  <tag k="maxspeed" v="130"/>
+  <tag k="lanes"    v="3"/>
+</way>
+\end{verbatim}
+
+\noindent A \textbf{relation} groups nodes, ways, and other relations
+into a named semantic role: for example, assembling the individual
+way segments of a motorway into a single named route, or encoding a
+polygon with holes (an outer boundary way and one or more inner
+boundary ways):
+
+\begin{verbatim}
+<relation id="3001">
+  <member type="way" ref="2001" role="outer"/>
+  <member type="way" ref="2002" role="inner"/>
+  <tag k="type"    v="multipolygon"/>
+  <tag k="landuse" v="forest"/>
+</relation>
+\end{verbatim}
+
+\noindent The three element types together form a flexible, layered
+graph: nodes provide the geodetic anchor points in WGS~84
+$(\phi, \lambda)$ coordinates, ways chain them into linear and areal
+geometry, and relations impose higher-order semantic structure.  The
+GFM must learn to produce output that is equivalent in content to
+this representation, recovering not only the correct geodetic
+coordinates of each element but also the correct tags and the correct
+graph connectivity among them.
+
+% ------------------------------------------------------------------
+\subsection{HD Map Representation}
+% ------------------------------------------------------------------
+
+An HD Map is a substantially richer data structure than a Base Map.
+Where a Base Map records the \emph{existence} and \emph{rough shape}
+of a road in geodetic coordinates, an HD Map records the
+\emph{precise 3D geometry} of every lane boundary, road marking,
+sign, and surface feature at centimeter accuracy.  This precision
+demands a local Cartesian coordinate frame rather than geodetic
+coordinates.  Working in meters rather than degrees makes geometric
+operations (distance, offset, intersection) straightforward.  The
+Earth's curvature is not negligible at this precision (1 km from the
+origin, the ellipsoid surface lies about 8 cm below the local
+horizontal plane), but a local Cartesian frame represents it exactly:
+the curvature simply shows up as a small negative $u$ coordinate.  The
+standard choice is the \textbf{East-North-Up (ENU) frame}
+introduced in Section~\ref{sec:enu}, anchored at a reference origin
+$\mathbf{O}_{local}$.
+
+\paragraph{The Local ENU Origin.}
+The origin $\mathbf{O}_{local}$ of the ENU frame is stored as a
+geodetic triple $(\phi_0, \lambda_0, h_0)$ in WGS~84 coordinates.
+This triple serves two roles: it is the human-readable geographic
+anchor of the HD map tile (locating it unambiguously on the Earth's
+surface), and it is the input to Equation~\eqref{eq:ecef} that
+produces the ECEF point $\mathbf{X}_0$ required by the ENU rotation
+matrix $\mathbf{R}_{\text{ENU}}(\phi_0, \lambda_0)$
+(Equation~\ref{eq:enu_rotation}).  Every 3D coordinate in the HD map
+is then an ENU displacement $(e, n, u)$ measured in metres from
+$\mathbf{X}_0$, recoverable to full ECEF precision via
+Equation~\eqref{eq:enu_transform}.  The chain
+\[
+  (\phi_0, \lambda_0, h_0)
+  \;\xrightarrow{\text{Eq.~\ref{eq:ecef}}}\;
+  \mathbf{X}_0 \in \mathbb{R}^3
+  \;\xrightarrow{\text{Eq.~\ref{eq:enu_transform}}}\;
+  \mathcal{F}_{enu}
+\]
+anchors the entire HD map tile to the global WGS~84 spheroid with no
+loss of geodetic precision.
+
+The standard representation organizes HD map content into two
+interlocking components:
+
+\begin{itemize}
+    \item \textbf{Geometric primitives layer.} Every physical feature
+    in the driving environment is stored as a typed geometric object
+    in the local ENU frame
+    $\mathcal{F}_{enu} = \{ \mathbf{O}_{local}, \hat{\mathbf{e}},
+    \hat{\mathbf{n}}, \hat{\mathbf{u}} \}$, where $\hat{\mathbf{e}}$
+    points East, $\hat{\mathbf{n}}$ points North, and $\hat{\mathbf{u}}$
+    points Up relative to the WGS~84 ellipsoid at $\mathbf{O}_{local}$:
+
+    \begin{itemize}
+        \item \emph{Lane boundaries}: 3D polylines $\mathcal{L}$
+        defined by an ordered sequence of ENU waypoints:
+        $$\mathcal{L} = \{ \mathbf{p}_k \in \mathbb{R}^3 \mid
+        \mathbf{p}_k = (e_k, n_k, u_k),\,
+        \|\mathbf{p}_{k+1} - \mathbf{p}_k\|_2 \leq 0.1\text{m}
+        \}_{k=1}^{K}$$
+        where $(e_k, n_k)$ are horizontal displacements in metres
+        from $\mathbf{O}_{local}$ and $u_k$ is the displacement along
+        the origin's up axis $\hat{\mathbf{u}}$.  This is not the same
+        as height above the ellipsoid at that point: because the
+        ellipsoid curves away from the tangent plane, a point on the
+        ellipsoid 1 km from the origin has $u \approx -8$ cm.  The spacing constraint
+        $\|\mathbf{p}_{k+1} - \mathbf{p}_k\|_2 \leq 0.1$\,m ensures
+        centimeter-level geometric fidelity along curved lane edges.
+        Each polyline is annotated with a boundary type attribute
+        vector $\mathcal{A}_L \in
+        \{\text{solid, dashed, curb, barrier}\}$.
+
+        \item \emph{Road markings}: 3D polygons $\mathcal{M}$
+        representing the boundary of painted features (e.g., arrows,
+        stop lines), defined by $M$ ENU boundary vertices:
+        $$\mathcal{M} = \{ \mathbf{v}_i \in \mathbb{R}^3 \mid
+        \mathbf{v}_i = (e_i, n_i, u_i) \}_{i=1}^{M}$$
+        where the sequence forms a closed loop
+        $(\mathbf{v}_M \to \mathbf{v}_1)$ and all vertices are
+        constrained to the local road surface manifold $\mathcal{S}$,
+        such that $u_i = f_{\text{surface}}(e_i, n_i)$.  The surface
+        function $f_{\text{surface}}$ is itself part of the HD map,
+        encoded as the road surface mesh described below.
+
+        \item \emph{Traffic signs and signals}: Oriented 3D bounding
+        boxes $\mathbf{B}$ in the ENU frame, defined by:
+        $$\mathbf{B} = \{ \mathbf{c}, \mathbf{s}, \theta \}$$
+        where $\mathbf{c} = (e_c, n_c, u_c)$ is the geometric center
+        in ENU coordinates, $\mathbf{s} = (w, h, d)$ are the
+        dimensions in metres (width, height, depth), and
+        $\theta \in [0, 2\pi)$ is the yaw angle measured from the
+        East axis $\hat{\mathbf{e}}$ in the horizontal ENU plane.
+
+        \item \emph{Road surface}: A triangulated mesh
+        $\mathcal{T} = (\mathcal{V}, \mathcal{F})$ where:
+        \begin{itemize}
+            \item $\mathcal{V} = \{ \mathbf{v}_j = (e_j, n_j, u_j) \}$
+            is the set of ENU vertices encoding the surface's $u$
+            coordinate with centimeter-level precision.
+            \item $\mathcal{F} = \{ (j, k, l) \}$ is the set of
+            triangular faces satisfying the Delaunay condition in the
+            $(e, n)$ horizontal plane.
+            \item Material properties are encoded via a semantic
+            mapping $\mu: \mathcal{F} \to
+            \{\text{asphalt}, \allowbreak\text{concrete}, \allowbreak\text{gravel}\}$.
+            \item Potholes are identified as subsets of faces
+            $\mathcal{F}_{pothole} \subset \mathcal{F}$ with high
+            local variance in the surface normal $\hat{\mathbf{n}}_f$.
+        \end{itemize}
+    \end{itemize}
+
+  \item \textbf{Topology graph (lanelet graph).}  The geometric
+    primitives alone do not tell a vehicle \emph{how to drive}.  A
+    \textbf{lanelet}~\cite{bender2014lanelets} is the fundamental
+    topological unit of an HD Map: it is a short, directed segment of
+    drivable surface bounded on its left and right by two lane boundary
+    polylines, both expressed in the same local ENU frame.  Formally,
+    a lanelet is a tuple $\ell = (\mathbf{L}_{\text{left}},\,
+    \mathbf{L}_{\text{right}},\, \mathcal{A})$, where
+    $\mathbf{L}_{\text{left}}$ and $\mathbf{L}_{\text{right}}$ are
+    the bounding ENU polylines and $\mathcal{A}$ is a set of
+    regulatory attributes (speed limit, right-of-way, allowed
+    maneuvers).  Lanelets are connected into a directed graph
+    $\mathcal{G}_{\text{HD}} = (\mathcal{L},
+    \mathcal{E}_{\text{HD}})$, where a directed edge
+    $({\ell}_i, {\ell}_j) \in \mathcal{E}_{\text{HD}}$ encodes that a
+    vehicle may legally proceed from lanelet $\ell_i$ to lanelet
+    $\ell_j$.  A full intersection may contain dozens of lanelets and
+    hundreds of edges encoding every permitted turning movement.
+\end{itemize}
+
+\paragraph{Concrete Illustration: OpenDRIVE.}
+
+The OpenDRIVE standard~\cite{dupuis2010opendrive}, now maintained
+by ASAM~\cite{asam2026opendrive}, is the dominant
+format for HD map exchange in the autonomous driving industry.  It
+represents road geometry as a hierarchy of \emph{roads},
+\emph{lane sections}, and \emph{lanes}, where each road's
+center-line is parameterized as a smooth curve (clothoid or
+polynomial spline) and lane boundaries are derived from it by lateral
+offsets.  Crucially, every OpenDRIVE file begins with a
+\texttt{<header>} block that anchors the entire local coordinate
+system to the global WGS~84 spheroid via a \texttt{<geoReference>}
+element containing a PROJ projection string:
+
+\begin{verbatim}
+<OpenDRIVE>
+  <header revMajor="1" revMinor="9"
+          name="Paris_7th_Arrondissement"
+          version="1.0"
+          date="2024-03-15T10:00:00"
+          north="1000.0" south="0.0"
+          east="1000.0"  west="0.0">
+    <geoReference>
+      <![CDATA[+proj=tmerc +lat_0=48.8584700
+               +lon_0=2.2944600
+               +k=1.0 +x_0=0.0 +y_0=0.0
+               +ellps=WGS84
+               +towgs84=0,0,0,0,0,0,0
+               +units=m +no_defs]]>
+    </geoReference>
+  </header>
+\end{verbatim}
+
+\noindent The PROJ string deserves careful reading, as it is the
+precise mathematical specification of how every $(x, y)$ coordinate
+in the file maps to a global geodetic position.  The projection type
+\texttt{+proj=tmerc} is a \textbf{Transverse Mercator} projection,
+the standard choice for HD maps covering areas up to a few tens of
+kilometers in extent, where its distortion is negligible.  The
+parameters \texttt{+lat\_0=48.8584700} and
+\texttt{+lon\_0=2.2944600} set the geodetic origin of the projection
+to $(\phi_0, \lambda_0) = (48.8584700^\circ\,\text{N},\;
+2.2944600^\circ\,\text{E})$, exactly the Eiffel Tower node from
+the OSM example above.  The offsets \texttt{+x\_0=0.0} and
+\texttt{+y\_0=0.0} place the Cartesian origin at this geodetic point,
+so a coordinate $(x, y) = (0, 0)$ in the file corresponds to the
+Eiffel Tower's base.  The parameter \texttt{+ellps=WGS84} specifies
+that distances are measured on the same WGS~84 spheroid used
+throughout Section~\ref{sec:geodetic}, and \texttt{+units=m}
+confirms that all coordinates are in metres.
+
+Within this projection, the file's $(x, y)$ coordinates are
+\emph{approximately} equivalent to the local ENU East and North
+displacements $(e, n)$ computed via Equation~\eqref{eq:enu_transform}
+from the same geodetic origin.  The approximation is extremely tight
+(sub-millimetre over a 1\,km tile) because the Transverse
+Mercator projection is conformal (angle-preserving) and its scale
+distortion at the origin is identically zero by construction.
+Elevation $u$ does not appear in the \texttt{<planView>} geometry
+because OpenDRIVE separates horizontal and vertical geometry by
+design: the plan-view curve defines the road's horizontal path, while
+a separate \texttt{<elevationProfile>} element encodes the road's
+elevation as a polynomial function of arc-length position $s$ along
+the center-line.  OpenDRIVE does not fix the zero of this elevation:
+it is set by the file's georeferencing~\cite{asam2026opendrive}, and
+in this example we take it to be height above the WGS~84 ellipsoid.  This separation mirrors the
+geodetic decomposition of Section~\ref{sec:ecef}: horizontal position
+is governed by $(\phi, \lambda)$ and vertical position by $h$, and
+the two are independent degrees of freedom on the WGS~84 spheroid.
+
+With the header establishing global localization, the road geometry
+and lane structure follow:
+
+\begin{verbatim}
+  <road name="Avenue_Gustave_Eiffel"
+        length="432.7" id="42" junction="-1">
+    <planView>
+      <!--
+        Center-line: clothoid arc.
+        x, y are Transverse Mercator Easting and Northing
+        in metres from the Eiffel Tower origin (lat_0, lon_0).
+        hdg is heading in radians measured counter-clockwise
+        from the +x (East) axis: 0 = east, pi/2 = north.
+        No z coordinate appears here: elevation is encoded
+        separately in <elevationProfile> below.
+      -->
+      <geometry s="0.0"
+                x="120.0" y="85.0"
+                hdg="0.314"  length="432.7">
+        <spiral curvStart="0.000" curvEnd="0.002"/>
+      </geometry>
+    </planView>
+    <elevationProfile>
+      <!--
+        Elevation (here: height above the WGS84 ellipsoid)
+        as a cubic polynomial in arc-length s:
+        z(s) = a + b*s + c*s^2 + d*s^3
+        At s=0: z = 80.2 m (ground near the tower: about 35 m
+        above sea level plus the 45 m geoid height).
+      -->
+      <elevation s="0.0" a="80.2" b="0.003"
+                 c="-0.000005" d="0.0"/>
+    </elevationProfile>
+    <lanes>
+      <laneSection s="0.0">
+        <left>
+          <lane id="1" type="driving" level="false">
+            <width sOffset="0.0" a="3.75"/>
+          </lane>
+        </left>
+        <center>
+          <lane id="0" type="none"/>
+        </center>
+        <right>
+          <lane id="-1" type="driving" level="false">
+            <width sOffset="0.0" a="3.75"/>
+            <speed sOffset="0.0" max="50" unit="km/h"/>
+          </lane>
+        </right>
+      </laneSection>
+    </lanes>
+    <signals>
+      <!--
+        Speed limit sign at s=210m along the road,
+        t=-4.5m lateral offset from center-line, just beyond
+        the right edge of lane -1 (t from -3.75 to 0); negative
+        t = right side of road in OpenDRIVE convention.
+        Position in global ENU / ECEF recovered by evaluating
+        the center-line curve at s=210, applying lateral offset
+        t=-4.5m perpendicular to the heading, and looking up
+        elevation from the elevationProfile at s=210.
+      -->
+      <signal s="210.0" t="-4.5" id="77"
+              name="speed_limit"
+              dynamic="no" orientation="+">
+        <validity fromLane="-1" toLane="-1"/>
+      </signal>
+    </signals>
+  </road>
+</OpenDRIVE>
+\end{verbatim}
+
+\noindent Several features of this representation are worth noting in
+light of the coordinate machinery developed in
+Section~\ref{sec:geodetic}.  First, the road's shape is stored not as
+a list of ENU waypoints but as a \textbf{compact parametric curve}: a
+single clothoid arc defined by its start position $(x, y)$ in
+Transverse Mercator coordinates, a heading angle \texttt{hdg}, a
+length, and a curvature range.  The full ENU position of any point
+along the road, including any lane boundary waypoint, can be
+reconstructed on demand by evaluating the parametric curve at the
+desired arc-length $s$, applying the lateral \texttt{width} offset
+perpendicular to the heading, and reading the elevation from the
+\texttt{<elevationProfile>} polynomial.  The resulting $(x, y)$ are,
+to within a millimetre, the local ENU east and north coordinates.
+The elevation $z$ is a height, not the ENU $u$ coordinate, so the
+cleanest route to ECEF is to invert the projection to get
+$(\phi, \lambda)$, combine it with the ellipsoidal height, and apply
+Equation~\eqref{eq:ecef}.  This requires knowing the elevation's
+vertical datum, which the PROJ string above does not state.
+
+Second, the sign's global position is \emph{implicit}: it is not
+stored as an explicit $(e, n, u)$ triple but is derived procedurally
+from the arc-length parameter $s = 210$\,m and lateral offset
+$t = -4.5$\,m along the road center-line.  This procedural encoding
+is compact and topologically consistent (moving the road
+automatically moves the sign), but explicit 3D waypoints exist only
+after the curve is evaluated, and a model that predicts the curve
+parameters directly must learn the nonlinear map from those
+parameters to geometry.  Whether to predict
+the implicit parameters directly or to materialize the explicit ENU
+waypoints and predict those instead is one of the key architectural
+decisions addressed in Section~\ref{sec:vocab}.
+
+% ------------------------------------------------------------------
+\subsection{Why Both Representations Challenge a Neural Model}
+% ------------------------------------------------------------------
+
+The juxtaposition of Base Map and HD Map representations exposes the
+core difficulty of building a unified geo-spatial foundational model.
+A Base Map graph $\mathcal{G}$ is \emph{topologically rich but
+geometrically coarse}: the graph structure (which intersections
+connect to which roads) is the primary information, and waypoint
+positions are stored as geodetic coordinates $(\phi, \lambda)$ whose
+metric relationships require the full ECEF machinery of
+Section~\ref{sec:geodetic} to evaluate.  An HD Map lanelet graph
+$\mathcal{G}_{\text{HD}}$ is \emph{geometrically precise but
+topologically local}: the centimeter-accurate ENU polylines are the
+primary information, and the graph encodes only the immediately
+drivable neighborhood within a single tile's ENU frame.
+
+Both representations mix \textbf{discrete} structure (graph
+connectivity, semantic labels, regulatory categories) with
+\textbf{continuous} geometry (waypoint coordinates, bounding box
+dimensions, surface elevation).  Standard neural architectures
+designed for either pure sequences (language models) or pure grids
+(convolutional networks) handle one or the other well, but not both
+simultaneously and not at the resolution and geographic scale required
+here.  A tokenization scheme that is merely regular (dividing the
+Earth into equal-latitude-longitude cells, for instance) would
+introduce the same projection distortions we eliminated in
+Section~\ref{sec:geodetic}: cells near the poles would represent
+far smaller physical areas than cells near the equator, producing a
+spatially inconsistent token space.
+
+The principled solution, developed in
+Chapter~\ref{ch:geospatial_fm}, is to discretize the Earth's surface using a hierarchy of
+\emph{approximately equal-area} cells on the sphere (the S2 geometry
+system) and to linearize
+those cells into a token sequence using a space-filling curve that
+preserves spatial locality.  This tokenization scheme bridges the
+gap between the continuous, curved, multi-scale geometry of Base Maps
+and HD Maps on one side, and the discrete, flat, fixed-length token
+sequences required by Transformer architectures on the other.
+
+% ------------------------------------------------------------------
+\section{From Foundations to a Model}
+\label{sec:to_model}
+% ------------------------------------------------------------------
+
+This chapter has given every measurement a single, consistent home on
+the Earth.  The WGS~84 ellipsoid and the geoid fix what a position
+and a height mean; the ECEF and ENU frames give the global and local
+Cartesian coordinates in which geometry can be computed without
+projection distortion; the camera and LiDAR models turn raw pixels
+and laser ranges into points in those frames; and Base Maps and HD
+Maps store the results as graphs, polylines and surfaces.
+
+None of this is yet something a Transformer can consume.
+Chapter~\ref{ch:geospatial_fm} takes the next step: it turns the
+curved surface of the Earth into a discrete, locality-preserving
+token space, tokenizes imagery and LiDAR in it, and fuses the two
+modalities by attention restricted to tokens on the same ground.

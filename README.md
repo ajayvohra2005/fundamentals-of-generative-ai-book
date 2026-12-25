@@ -11,7 +11,7 @@ This book is an introduction to the fundamentals of Generative AI. The book atte
 ## Project Structure
 * `/src/book.tex`: The main LaTeX file. It holds the preamble and pulls in the parts below, in order.
 * `/src/frontmatter`: The copyright page.
-* `/src/chapters`: One LaTeX file per chapter (`01-introduction.tex` … `11-geospatial-foundation-models.tex`).
+* `/src/chapters`: One LaTeX file per chapter (`01-introduction.tex` … `13-training-geospatial-foundation-models.tex`).
 * `/src/backmatter`: The bibliography, shared by all chapters.
 * `/src/images`: Images used in the book.
 * `/scripts`: Any tools used to build the book (e.g., Pandoc scripts).

@@ -1,0 +1,1383 @@
+%% ============================================================
+%%  Chapter: Training Geo-spatial Foundational Models
+%%  Split from Chapter 11 (December 2026): pre-training,
+%%  fine-tuning, datasets, organised by training regime.
+%% ============================================================
+
+\chapter{Training Geo-spatial Foundational Models}
+\label{ch:gfm_training}
+
+Chapter~\ref{ch:geospatial_fm} built the Geo-spatial Foundational
+Model (GFM): the coordinate frames, the S2 token space, the
+tokenization of imagery and LiDAR, the fusion of the two, and the
+family of configurations in Table~\ref{tab:gfm_types}.  This chapter
+trains it.  How a model is trained depends on the data it learns
+from, and the data behind Base Maps and HD Maps come from different
+sensors, at different scales, with different coverage.  We therefore
+begin by separating the two settings.
+
+% ------------------------------------------------------------------
+\section{Two Training Regimes}
+\label{sec:regimes}
+% ------------------------------------------------------------------
+
+\paragraph{Base Maps and terrain.}
+Base Maps are drawn largely from overhead imagery.  OpenStreetMap
+contributors add roads and buildings by tracing orthorectified
+images, most of them from satellites, and refine the result by ground
+survey~\cite{osm2026aerial}.  When the product also needs elevation,
+such as terrain or building heights, airborne LiDAR
+supplies it.  The U.S. 3D Elevation Program, for example, exists to
+provide ``high-quality topographic data and three-dimensional (3D)
+representations of the Nation's natural and constructed features,''
+and by the end of fiscal year 2025 baseline data was available or in
+progress for 99\% of the country~\cite{usgs3dep}.  Both streams look
+down from above and cover wide areas, so a training example is
+naturally a fixed S2 tile in which every image patch has LiDAR
+beneath it.
+
+\paragraph{HD Maps.}
+HD Maps are built differently.  Their production commonly relies on
+sensor-intensive mobile mapping campaigns~\cite{he2026geodata}:
+vehicles drive the roads to collect accurate measurements, which are
+then annotated by hand~\cite{cho2025siomapper}.  The sensors that
+travel together are the vehicle's own LiDAR and cameras.  The nuScenes
+vehicle, for instance, carries 6 cameras, 5 radars and 1
+LiDAR~\cite{caesar2020nuscenes}, and online HD map models such as
+HDMapNet fuse exactly these camera and LiDAR
+streams~\cite{li2022hdmapnet}.  Coverage follows the roads that were
+driven, so a training example is a corridor along a drive rather
+than a square tile.  Satellite imagery has a supporting role: it
+extends the view beyond the range of the onboard sensors and around
+occlusions~\cite{gao2024complementing}.  It cannot supply centimetre
+geometry, however.  Even WorldView-3 resolves only 0.31\,m in its
+panchromatic band and is geolocated to about 3\,m without ground
+control~\cite{eoportal2026worldview3}, so satellite imagery must be
+co-registered to the vehicle data before it is fused.
+
+\begin{table}[htbp]
+  \centering
+  \caption{The two training regimes of the GFM.  Configuration types
+    refer to Table~\ref{tab:gfm_types}.}
+  \label{tab:regimes}
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabular}{p{2.6cm} p{4.6cm} p{4.6cm}}
+    \hline
+    & \textbf{Base Map and terrain} & \textbf{HD Map} \\
+    \hline
+    Products & road network, buildings, land use, terrain &
+      lane geometry, markings, signs \\
+    Configurations & Types 1, 3, 5 & Types 2, 4, 6 \\
+    Sensors & satellite or aerial imagery; airborne LiDAR &
+      ground LiDAR; vehicle cameras; satellite imagery as context \\
+    Training example & fixed S2 tile & corridor along a drive \\
+    Accuracy & metre level & centimetre level \\
+    \hline
+  \end{tabular}
+\end{table}
+
+The two regimes share most of their machinery: the masking scheme,
+the contrastive alignment, the canonical output vocabulary and the
+fine-tuning losses.  They differ in what a training example is, in
+which tokens it contains, and in what the reconstruction targets
+should be.  The remainder of this chapter develops the shared
+machinery first (Section~\ref{sec:pretraining_objectives}), then the
+choices specific to each regime (Sections~\ref{sec:regime_a}
+and~\ref{sec:regime_b}), fine-tuning for map generation
+(Section~\ref{sec:sft-map-generation}), the training curriculum
+(Section~\ref{sec:curriculum}), and the open datasets that make it
+possible (Section~\ref{sec:datasets}).
+
+% ------------------------------------------------------------------
+\section{Shared Pre-training Machinery}
+\label{sec:pretraining_objectives}
+% ------------------------------------------------------------------
+
+Pre-training teaches the backbone the structure of the physical world
+from raw sensor data alone, without any map annotation.  This section
+sets out the parts that both regimes share: how one backbone serves
+two regimes, the masked reconstruction objective, the contrastive
+alignment between modalities, and the way a training example is
+assembled into a fixed-shape sequence.
+Sections~\ref{sec:regime_a} and~\ref{sec:regime_b} then fill in what
+each regime puts into that sequence.
+
+\subsection{One Backbone, Two Regimes}
+\label{sec:shared_backbone}
+
+A single Transformer backbone is trained on both regimes.  What
+differs between them is handled at the two ends of the network:
+
+\begin{itemize}
+  \item \textbf{Tokenizers.}  Each sensor stream has its own feature
+    extractor $\psi^{(m)}$ and projection $\mathbf{W}^{(m)}_{\text{proj}}$
+    (Equation~\eqref{eq:universal_token}): image patches, airborne
+    LiDAR cells, ground LiDAR pillars, and camera features lifted onto
+    the ground.  Base Map and POI tokens use the same tokenizers in
+    both regimes.
+  \item \textbf{Positional cell tables.}  The two regimes work at very
+    different scales, so each has its own operating S2 level and its
+    own cell embedding table $\mathbf{E}_{\text{cell}}$.  The offset
+    projection $\mathbf{W}_{\delta}$ of
+    Equation~\eqref{eq:pos_emb} is shared.
+  \item \textbf{Decoders.}  Each reconstruction target has its own
+    small decoder.  Image pixels are decoded the same way in both
+    regimes; the LiDAR targets differ, because airborne and ground
+    LiDAR measure different things.
+\end{itemize}
+
+\noindent Everything between the tokenizers and the decoders is
+shared: the self-attention layers, the fusion cross-attention of
+Section~\ref{sec:fusion}, and the fused embedding
+$\mathbf{T}^{\text{geo}}$.  Because the two regimes produce sequences
+with different block layouts (Section~\ref{sec:batch_assembly}), each
+batch is drawn from one regime only.
+
+\subsection{Masked Reconstruction}
+\label{sec:masked_reconstruction}
+
+Masked autoencoding~\cite{he2022masked} hides some tokens and trains
+the model to reconstruct what they contained.  A masked token keeps
+its positional embedding and has its feature replaced by
+$\mathbf{e}_{\texttt{[MASK]}}$ (Equation~\eqref{eq:masked_token}), so
+the model always knows \emph{where} it is asked to reconstruct.
+
+For each modality $m$ with a reconstruction target, let
+$\mathcal{M}_m$ be the set of its masked tokens, $y_i$ the target of
+token $i$, and $\mathrm{Dec}_m$ its decoder.  The reconstruction loss
+is
+\begin{equation}
+  \mathcal{L}^{\text{rec}}_{m} =
+    \frac{1}{|\mathcal{M}_m|}
+    \sum_{i \in \mathcal{M}_m}
+      \ell_m\bigl(\mathrm{Dec}_m(\mathbf{t}^{\text{geo}}_i),\; y_i\bigr),
+  \label{eq:rec_loss}
+\end{equation}
+where $\mathbf{t}^{\text{geo}}_i$ is row $i$ of the fused embedding
+and $\ell_m$ is a per-token error.  For image patches the target is
+the patch's pixel values, normalized to zero mean and unit variance
+within the patch as in MAE~\cite{he2022masked}, and $\ell_m$ is the
+squared error.  The LiDAR targets and their errors are defined per
+regime, in Equations~\eqref{eq:loss_regime_a}
+and~\eqref{eq:cross_modal_loss}.
+
+\paragraph{Within-modality and cross-modal reconstruction.}
+Which tokens are visible decides what the model must learn.  If a
+fraction of the image patches is hidden while the rest of the imagery
+and all of the LiDAR stay visible, the task is mostly
+\emph{within-modality}: fill in a patch from its neighbours.  If the
+entire LiDAR stream is hidden, the task is \emph{cross-modal}: infer
+3D geometry from imagery alone.  To reconstruct geometry from
+imagery the model must learn physical priors, such as the relation
+between a shadow's length and the height of what casts it.  The
+reverse, hiding all imagery, forces it to predict appearance from
+geometry.
+
+Each case could be written as a separately weighted loss, but they
+differ only in the mask.  We adopt the multi-modal masking scheme of
+MultiMAE~\cite{bachmann2022multimae}.  For each training example, a
+fixed budget of visible tokens is divided among the modalities
+present by drawing their shares from a symmetric Dirichlet
+distribution with concentration $\alpha$; tokens are then sampled
+uniformly without replacement within each modality.  A small
+$\alpha$ tends to give most of the budget to one modality and so
+produces mostly cross-modal examples; a large $\alpha$ produces
+balanced ones.  Ablations on multi-modal masked models report that
+sampling uniformly over the simplex performs well on
+average~\cite{mizrahi20234m}, and we take $\alpha = 1$ as the
+default.  A modality absent from an example simply receives no
+share, so imagery-only tiles need no special handling.
+
+Because the reconstruction targets are normalized (per patch for
+imagery, per component for LiDAR geometry), the reconstruction terms
+are of comparable magnitude and are added without weights.  Where
+hand-tuning proves inadequate, the uncertainty weighting of Kendall
+et al.~\cite{kendall2018multitask}, which learns a scale per loss and
+includes a logarithmic term to prevent any weight from collapsing to
+zero, is the natural alternative.  We do not adopt it by default,
+since unifying the reconstruction cases under one mask has already
+removed most of the weights it would set.
+
+\subsection{Contrastive Alignment}
+\label{sec:alignment}
+
+Beyond reconstruction, two tokens that describe the same piece of
+ground should have similar embeddings whichever stream they came
+from.  Alignment is defined between \emph{tokens}, not between whole
+examples.  Pooling each stream to a single vector and contrasting
+examples would be easier, but it would not teach the property we
+want: telling a dense urban tile from farmland needs only coarse
+statistics, and can be done without ever learning which image patch
+lies over which LiDAR cell.
+
+A \textbf{positive pair} is an image-side token and a LiDAR token
+whose ground footprints coincide under the footprint rule of
+Equation~\eqref{eq:footprint_rule}.  Each regime states which tokens
+form its pairs.  Let $\mathcal{B}$ be a set of $M$ such pairs sampled
+from one example, and let $\mathbf{z}^{\text{img}}_a$ and
+$\mathbf{z}^{\text{lid}}_a$ be the $\ell_2$-normalized embeddings of
+pair $a \in \mathcal{B}$.  The symmetric contrastive
+loss~\cite{radford2021clip,chen2020simclr} is:
+
+\begin{equation}
+  \mathcal{L}_{\text{align}} =
+    -\frac{1}{2|\mathcal{B}|}
+    \sum_{a \in \mathcal{B}}
+    \left[
+      \log \frac{
+        \exp\!\bigl(
+          \mathbf{z}^{\text{img}}_a \cdot
+          \mathbf{z}^{\text{lid}}_a / \tau
+        \bigr)
+      }{
+        \sum_{b \in \mathcal{N}(a)}
+        \exp\!\bigl(
+          \mathbf{z}^{\text{img}}_a \cdot
+          \mathbf{z}^{\text{lid}}_b / \tau
+        \bigr)
+      }
+      +
+      \log \frac{
+        \exp\!\bigl(
+          \mathbf{z}^{\text{lid}}_a \cdot
+          \mathbf{z}^{\text{img}}_a / \tau
+        \bigr)
+      }{
+        \sum_{b \in \mathcal{N}(a)}
+        \exp\!\bigl(
+          \mathbf{z}^{\text{lid}}_a \cdot
+          \mathbf{z}^{\text{img}}_b / \tau
+        \bigr)
+      }
+    \right]
+  \label{eq:contrastive}
+\end{equation}
+
+where $\tau$ is a learnable temperature and $\mathcal{N}(a)$ is the
+candidate set for anchor $a$: pair $a$ itself together with all
+sampled pairs that lie more than $r$ grid steps away from it.  The
+exclusion radius matters.  The tokens nearest an anchor are often
+near-identical, such as two adjacent pieces of the same road surface
+or the same roof, so admitting them as negatives would push apart
+embeddings that ought to be close.  We use $r = 3$ grid steps of the
+image-side token grid.  We sample $M = 256$ pairs per example, which
+keeps the similarity matrix at $256 \times 256$ whatever the size of
+the example.  Averaging both directions makes LiDAR tokens anchors
+as well as candidates; the one-directional form would train the
+LiDAR stream only through the denominator.
+
+\subsection{The Combined Objective}
+
+The pre-training loss for one example is
+\begin{equation}
+  \mathcal{L}_{\text{total}} =
+    \mathcal{L}^{\text{rec}}_{\text{img}}
+    + \mathcal{L}^{\text{rec}}_{\text{lid}}
+    + \lambda_{\text{align}} \mathcal{L}_{\text{align}},
+  \label{eq:total_loss}
+\end{equation}
+with $\mathcal{L}^{\text{rec}}_{\text{lid}}$ the regime's LiDAR loss.
+Terms whose modality is absent are dropped: an imagery-only tile
+contributes only $\mathcal{L}^{\text{rec}}_{\text{img}}$.  Only the
+contrastive term, a log-probability rather than a normalized error,
+carries a coefficient.
+
+\begin{algorithm}[H]
+  \caption{GFM pre-training step (single batch from one regime)}
+  \label{alg:pretraining}
+  \begin{algorithmic}[1]
+    \Require Batch of $B$ examples from one regime; visible-token
+      budget; Dirichlet concentration $\alpha$; alignment weight
+      $\lambda_{\text{align}}$
+    \For{$b = 1$ to $B$}
+      \State Express all sensor data of example $b$ in its local ENU
+        frame (Equation~\eqref{eq:enu_transform})
+      \State Tokenize each stream with the regime's tokenizers;
+        tokenize Base Map and POI context
+        (Section~\ref{sec:conditioned-context})
+      \State Add positional embeddings (Equation~\eqref{eq:pos_emb})
+        using the regime's cell table
+      \State Assemble the fixed-layout sequence
+        (Section~\ref{sec:batch_assembly})
+      \State Draw visible shares $\sim \mathrm{Dir}(\alpha)$ over the
+        sensor modalities present; sample the reconstruction masks
+      \State Encode, fuse with masked cross-attention
+        (Equations~\eqref{eq:img2lid_attn},~\eqref{eq:lid2img_attn}),
+        and form $\mathbf{T}^{\text{geo}}$
+        (Equation~\eqref{eq:geo_embedding})
+      \State Decode masked tokens $\to \mathcal{L}^{\text{rec}}_{\text{img}}$,
+        $\mathcal{L}^{\text{rec}}_{\text{lid}}$
+        (Equation~\eqref{eq:rec_loss})
+      \State \textbf{if} example $b$ has LiDAR \textbf{then} sample
+        $M$ footprint-matched token pairs
+        $\to \mathcal{L}_{\text{align}}$
+        (Equation~\eqref{eq:contrastive})
+    \EndFor
+    \State Update $\theta$ with
+      $\nabla_\theta \mathcal{L}_{\text{total}}$
+      (Equation~\eqref{eq:total_loss}) averaged over the batch
+  \end{algorithmic}
+\end{algorithm}
+
+\subsection{Assembling a Training Sequence}
+\label{sec:batch_assembly}
+
+A training step consumes a fixed-shape batch, so every example must
+become a sequence with a fixed layout.  The sequence is divided into
+blocks of fixed length, one per stream, in the order of
+Equation~\eqref{eq:input_sequence}: conditioning context first, then
+the sensor streams.  Fixing the block lengths rather than only the
+total gives every example of a regime the same layout: a given index
+always belongs to the same stream.  The regimes choose their own
+block lengths (Tables~\ref{tab:seq_layout_a} and~\ref{tab:seq_layout_b}).
+
+\paragraph{Two distinct masks.}
+Assembly produces two boolean vectors over the sequence, and
+conflating them is a common source of error because they act in
+opposite directions.  The \textbf{padding mask} marks positions that
+correspond to nothing real: unused capacity in a block.  These hold a
+learned \texttt{[PAD]} embedding, are excluded from attention by an
+additive mask, and contribute no loss.  The \textbf{reconstruction
+mask} marks positions that correspond to something real which has
+been deliberately hidden.  These hold $\mathbf{e}_{\texttt{[MASK]}}$
+plus their positional embedding, take full part in attention, and
+are exactly the positions at which loss is computed.
+
+\paragraph{When a stream exceeds its block.}
+Two remedies are used, depending on the stream.  For sensor streams
+whose tokens are all alike, such as LiDAR pillars, a random subset of
+the right size is kept, as PointPillars does when a scan has more
+non-empty pillars than its limit~\cite{lang2019pointpillars}.  A
+uniform random subset removes tokens evenly, so no part of the scene
+is systematically lost, and a fresh subset is drawn each time the
+example is used.  For the map and POI blocks, whose tokens are
+structured features, truncation is used instead.  Truncation is not
+neutral: it removes content where content is densest, so whatever
+the ordering places last becomes invisible in exactly the examples
+that contain most of it.  Two mitigations are worth applying: order
+tokens within a block by Hilbert index
+(Equation~\eqref{eq:hilbert_locality}), so that truncation removes a
+contiguous region rather than an arbitrary class of feature, and
+record the truncation rate per example so that the bias can be
+measured.
+
+\paragraph{Assembly recipe.}
+For a single example:
+\begin{enumerate}
+\item Resolve the example's region (a tile or a corridor segment, by
+  regime) and fetch the modalities available for it.
+\item Tokenize each stream: map and POI
+  (Section~\ref{sec:conditioned-context}) and the regime's sensor
+  streams.
+\item Order the map and POI tokens by Hilbert index of their S2
+  cells, and truncate them to their block budgets.
+\item Subsample any sensor stream that exceeds its budget; pad any
+  block that is not full with \texttt{[PAD]}.
+\item Add empty-cell queries where the regime uses an occupancy
+  target (Section~\ref{sec:regime_b}).
+\item Add positional embeddings to every token, including empty-cell
+  queries.
+\item Draw the visible shares from $\mathrm{Dir}(\alpha)$ over the
+  sensor modalities present and set the reconstruction mask over the
+  sensor blocks; conditioning context is never masked.
+\item Replace the feature term at masked positions with
+  $\mathbf{e}_{\texttt{[MASK]}}$, keeping the positional term.
+\end{enumerate}
+
+% ------------------------------------------------------------------
+\section{Regime A: Base Maps and Terrain}
+\label{sec:regime_a}
+% ------------------------------------------------------------------
+
+\paragraph{The training example.}
+A regime A example is a level-13 S2 tile with the
+$1200 \times 1200$\,m region of interest of
+Table~\ref{tab:tile_example}, expressed in the tile's ENU frame.  It
+carries overhead imagery, airborne LiDAR where it exists, and the
+Base Map and POI data for the same area.  Satellite coverage is
+global and refreshed every few days, while airborne LiDAR is flown
+region by region, so most tiles in a regime A corpus carry imagery
+alone.  For those tiles image reconstruction is the only objective
+that can be evaluated, and it is the main training signal over most
+of the corpus; the LiDAR objectives below apply where both exist.
+
+\paragraph{Image tokens.}
+At 1\,m ground sample distance with patch size $p = 16$, each patch
+spans 16\,m and the ROI divides into $75 \times 75 = 5{,}625$
+patches.  With 10\,m Sentinel-2 imagery the same patch spans 160\,m
+and the ROI gives only $8 \times 8 = 64$ tokens; with 0.5\,m imagery
+it gives $150 \times 150 = 22{,}500$, four times the image block
+below, which would require splitting the ROI into sub-tiles.  We use
+1\,m imagery as the default.
+
+\paragraph{Airborne LiDAR tokens: one cell per image patch.}
+The LiDAR grid is chosen to match the image grid exactly: one LiDAR
+cell of $16 \times 16$\,m under each image patch, giving 5,625 LiDAR
+tokens.  The footprint rule of Equation~\eqref{eq:footprint_rule}
+then pairs each image patch with exactly one LiDAR token, so fusion
+and alignment become one-to-one.
+
+Each cell holds many returns.  The 3DEP quality level QL2 requires a
+pulse density of at least 2 points per square metre, and QL1 at least
+8~\cite{usgs2026ql}, so a 16\,m cell holds at least 512 returns at
+QL2.  The cell is encoded with the pillar encoder of
+Equation~\eqref{eq:pillar}, using the cell as the pillar and a random
+subset of its returns when there are too many, as PointPillars caps
+the points per pillar~\cite{lang2019pointpillars}.  Airborne LiDAR
+returns from almost every cell, so no occupancy target is needed: a
+cell with no returns, for example over open water, simply produces
+no token.
+
+A finer grid does not fit.  At 2\,m the tile has $600 \times 600 =
+360{,}000$ cells, 64 under every image patch, and nearly all of them
+are occupied.  The 16\,m cell is a deliberate match to what regime A
+needs: the Base Map products are metre-level, footprints and road
+edges come from the 1\,m pixels inside each patch, and what the LiDAR
+must add is height and shape at the scale of a building or a slope.
+
+\paragraph{Reconstruction targets.}
+For each LiDAR cell $c$ we compute four targets from its returns, all
+expressed relative to the tile's ENU origin and divided by a fixed
+height scale $\sigma_u = 10$\,m:
+\begin{itemize}
+  \item the mean height $\bar{h}_c$ of the returns;
+  \item the height range $r_c$, the difference between the 95th and
+    5th percentiles of return height, which is large over buildings
+    and trees and small over open ground;
+  \item the unit normal $\mathbf{n}_c$ of the best-fit plane through
+    the returns, the minor eigenvector of their covariance, which
+    records the cell's average slope or roof pitch;
+  \item the ground height $g_c$, the mean height of the returns
+    classified as ground, when the data carries that classification,
+    as LAS files can~\cite{asprs2019las}.
+\end{itemize}
+The LiDAR reconstruction loss of Equation~\eqref{eq:rec_loss} for
+regime A is then
+\begin{equation}
+  \mathcal{L}^{\text{rec}}_{\text{lid},A} =
+    \frac{1}{|\mathcal{M}_{\text{lid}}|}
+    \sum_{c \in \mathcal{M}_{\text{lid}}}
+    \Bigl(
+      (\hat{h}_c - \bar{h}_c)^2
+      + (\hat{r}_c - r_c)^2
+      + \|\hat{\mathbf{n}}_c - \mathbf{n}_c\|^2
+      + \gamma_c\, (\hat{g}_c - g_c)^2
+    \Bigr),
+  \label{eq:loss_regime_a}
+\end{equation}
+where $\gamma_c \in \{0, 1\}$ indicates whether cell $c$ has ground
+returns, and the hats denote decoder predictions.  Together the mean
+height and the ground height give the height of whatever stands on
+the ground, which is the quantity a 3D Base Map needs for each
+building.
+
+To predict these targets from imagery alone, when the LiDAR stream
+is masked, the model must learn the priors a photo interpreter uses:
+a long shadow beside a building implies a tall building, smooth
+shading across a hillside implies a slope, and a rough canopy
+texture implies trees with a large height range.  When a Base Map is
+present as conditioning context, the task becomes easier: a building
+footprint in the Base Map says where a height step is likely, and
+the model concentrates on how high it is.
+
+\paragraph{Alignment.}
+A positive pair is an image patch and the LiDAR cell beneath it.
+With $r = 3$ grid steps, the exclusion radius of
+Equation~\eqref{eq:contrastive} is 48\,m, and the 5,625 patches of a
+tile supply ample negatives.
+
+\paragraph{Sequence layout.}
+Table~\ref{tab:seq_layout_a} gives the regime A block budgets.  The
+positional embedding uses level 19 as the operating level, whose
+cells (about 17.6\,m) are close to the 16\,m patch footprint.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \begin{tabular}{lrl}
+    \hline
+    \textbf{Block} & \textbf{Budget} & \textbf{Basis} \\
+    \hline
+    $\mathbf{T}^{\text{map}}$ & 1{,}024 &
+      waypoints at $\Delta s \approx 70$\,m (level 17) \\
+    $\mathbf{T}^{\text{poi}}$ & 128 &
+      one token per POI; usually mostly padding \\
+    $\mathbf{T}^{\text{img}}$ & 5{,}632 &
+      $75 \times 75 = 5{,}625$ patches, $+7$ padding \\
+    $\mathbf{T}^{\text{lid}}$ & 5{,}632 &
+      one 16\,m cell per patch, $+7$ padding \\
+    \hline
+    Total & 12{,}416 & \\
+    \hline
+  \end{tabular}
+  \caption{Regime A block budgets for a $1.2 \times 1.2$\,km tile
+    with 1\,m imagery and $p = 16$.}
+  \label{tab:seq_layout_a}
+\end{table}
+
+% ------------------------------------------------------------------
+\section{Regime B: HD Maps}
+\label{sec:regime_b}
+% ------------------------------------------------------------------
+
+\paragraph{The training example.}
+A regime B example is a segment of a drive.  It covers the region
+around the vehicle at one moment: 30\,m ahead and behind and 15\,m to
+either side, the perception range used by online HD map
+models~\cite{liao2022maptr}.  The grids of this section are aligned
+with the vehicle's heading, as is usual for such models, and every
+token's centre is converted to ENU and geodetic coordinates in the
+usual way, so S2 positional embeddings and the footprint rule apply
+unchanged.  The example carries the vehicle's LiDAR and camera
+images, optionally a co-registered satellite crop, and the Base Map
+and POI data for the segment.
+
+\paragraph{Ground LiDAR tokens.}
+Pillars of $0.2 \times 0.2$\,m (Section~\ref{sec:pillars}) divide the
+$60 \times 30$\,m region into $300 \times 150 = 45{,}000$ cells, and
+unlike airborne LiDAR, ground LiDAR leaves most of them empty.  For a
+single scan of a 64-beam sensor, PointPillars reports 6,000 to 9,000
+non-empty pillars of 0.16\,m in the range it uses on KITTI, about
+97\% sparsity~\cite{lang2019pointpillars}.  Accumulating neighbouring
+scans with the vehicle's pose fills in more cells.  The LiDAR block
+holds up to 4,096 occupied pillars, a random subset when there are
+more (Section~\ref{sec:batch_assembly}), and an equal number of
+empty-cell queries.
+
+\paragraph{Empty-cell queries and the occupancy target.}
+Because only occupied pillars produce tokens, masking existing
+pillar tokens would reveal the occupancy map through the token
+positions alone: the model would be asked only for the shape of
+cells it had already been told contain returns, a known failure mode
+of masked point-cloud pre-training~\cite{hess2023masked}.  Assembly
+therefore draws a random sample of empty cells, equal in number to
+the occupied cells kept, and places a masked token at each, carrying
+that cell's positional embedding and no feature.  Let
+$\mathcal{G}^{+}$ be the occupied cells kept and $\mathcal{S}$ their
+union with the sampled empty ones.  Every cell of $\mathcal{S}$ that
+is masked receives a mask token, so the presence of a token conveys
+nothing about occupancy~\cite{hess2023masked}.
+
+\paragraph{Reconstruction targets.}
+For each queried cell the decoder predicts an occupancy logit
+$\hat{o}_{ij}$ and, for occupied cells, three geometric targets
+adapted from GeoMAE~\cite{liu2023geomae}: the normalized centroid of
+the cell's returns, the unit surface normal $\mathbf{n}_{ij}$
+obtained as the minor eigenvector of their covariance, and a surface
+curvature $\kappa_{ij}$, which we simplify to the ratio of the
+smallest eigenvalue to the sum of all three.  The centroid components
+are not on comparable scales: the horizontal ones are confined to
+their own cell and vary by at most $\Delta e / 2 = 0.1$\,m, while the
+vertical one spans the height of the scene.  They are therefore
+normalized separately:
+\begin{equation}
+  \tilde{\mathbf{p}}_{ij} =
+  \left(
+    \frac{\bar{p}_e - c_e}{\Delta e / 2},\;
+    \frac{\bar{p}_n - c_n}{\Delta n / 2},\;
+    \frac{\bar{p}_u}{\sigma_u}
+  \right),
+  \label{eq:centroid_normalized}
+\end{equation}
+with $\sigma_u = 10$\,m.  The first two components lie in $[-1, 1]$
+by the containment property of the pillar grid.  Without this
+normalization the objective would reduce to height regression, since
+the horizontal components would contribute almost no gradient.  The
+regime B LiDAR loss is
+\begin{equation}
+  \mathcal{L}^{\text{rec}}_{\text{lid},B} =
+      \frac{1}{|\mathcal{S}|}\sum_{(i,j) \in \mathcal{S}}
+        \mathrm{BCE}\bigl(\hat{o}_{ij},\, o_{ij}\bigr)
+      \;+\;
+      \frac{\beta}{|\mathcal{G}^{+}|}
+        \sum_{(i,j) \in \mathcal{G}^{+}}
+        \Bigl(
+          \bigl\| \hat{\mathbf{p}}_{ij} - \tilde{\mathbf{p}}_{ij} \bigr\|^2
+          + \bigl\| \hat{\mathbf{n}}_{ij} - \mathbf{n}_{ij} \bigr\|^2
+          + \bigl( \hat{\kappa}_{ij} - \kappa_{ij} \bigr)^2
+        \Bigr),
+  \label{eq:cross_modal_loss}
+\end{equation}
+with both sums taken over masked cells, $o_{ij} \in \{0, 1\}$ the
+occupancy label, and $\beta$ balancing the two terms.  Over all
+45,000 cells an unweighted cross-entropy would be minimized by
+predicting emptiness almost everywhere; the balanced sample
+$\mathcal{S}$ makes the two classes equally frequent, so the plain
+binary cross-entropy needs no class weighting.  The normal and
+curvature carry information the centroid cannot: a centroid tells a
+high cell from a low one, but only the normal tells pavement from a
+vertical curb face or a facade.
+
+When the LiDAR stream is masked entirely and the cameras are visible,
+these targets force the model to learn the fine priors that HD maps
+depend on: a sharp linear shadow along a road edge implies a curb,
+and a thin bright stripe at road level implies paint rather than a
+raised object.
+
+One centroid per pillar is a 2.5-dimensional representation and
+cannot express geometry with vertical overlap, such as a bridge
+crossing a road or a canopy above a footway.  Where that matters, a
+voxel occupancy target~\cite{min2022mae3d} is the natural
+substitution; over a $60 \times 30$\,m region it remains affordable,
+whereas over a 1.2\,km tile a voxel grid at 0.2\,m horizontal and
+0.5\,m vertical spacing would exceed $10^9$ cells.
+
+\paragraph{Camera tokens by lifting to the ground grid.}
+A camera patch does not sit at one ground position, so it cannot
+receive an S2 positional embedding the way an overhead patch does.
+We therefore build camera tokens the other way round, following
+BEVFormer~\cite{li2022bevformer}: start from a grid of cells on the
+ground, the bird's-eye view (BEV), and let each cell gather the
+image features that belong to it.  For BEV cell $c$ with centre
+$(c_e, c_n)$, take $N_{\text{ref}}$ anchor points
+$(c_e, c_n, u_j)$ at fixed heights $u_1, \ldots, u_{N_{\text{ref}}}$,
+project each into every camera $k$ with
+Equation~\eqref{eq:projection}, and let $\mathcal{V}_c$ be the
+cameras in which at least one anchor lands inside the image.  The
+cell's camera feature is
+\begin{equation}
+  \mathbf{f}^{\text{cam}}_c =
+    \frac{1}{|\mathcal{V}_c|}
+    \sum_{k \in \mathcal{V}_c}
+    \sum_{j=1}^{N_{\text{ref}}}
+      \mathrm{Attn}\bigl(\mathbf{q}_c,\; \mathcal{P}_k(c, j),\; \mathbf{F}_k\bigr),
+  \label{eq:bev_lifting}
+\end{equation}
+where $\mathbf{F}_k$ is the feature map of camera $k$,
+$\mathcal{P}_k(c, j)$ the pixel to which anchor $j$ projects,
+$\mathbf{q}_c$ a learned query for the cell, and $\mathrm{Attn}$ an
+attention over features sampled around that pixel (deformable
+attention in BEVFormer).  BEVFormer uses $N_{\text{ref}} = 4$ anchors
+at heights spaced uniformly from $-5$ to 3\,m in the vehicle frame, and BEV
+cells of 0.512\,m~\cite{li2022bevformer}; MapTR uses cells of 0.3 to
+0.75\,m~\cite{liao2022maptr}.  We use 1\,m cells, giving
+$60 \times 30 = 1{,}800$ camera tokens, each covering a $5 \times 5$
+block of LiDAR pillars.
+
+The lamp post of Section~\ref{sec:projection} shows the lifting at
+work.  The BEV cell that contains it, with anchors running from the
+road, 1.8\,m below the sensor, to 3\,m above it, projects to the
+pixel column $u = 643$ from $v = 758$ up to $v = 282$, the same
+pixels the projection example found.  Its feature is therefore
+gathered from the image of the lamp post.  After lifting, camera
+tokens have ground positions and receive S2 positional embeddings
+like every other token, and their alignment with the LiDAR pillars
+is the footprint rule: each pillar lies in exactly one camera cell.
+The lifting is how the vehicle-camera projection of
+Section~\ref{sec:projection} enters the model.  Camera tokens take
+part in masking, which makes the LiDAR tasks harder, but have no
+reconstruction target of their own, since their content is a learned
+feature rather than raw data.
+
+\paragraph{Satellite context.}
+A satellite crop larger than the region, for example $120 \times
+60$\,m at 0.5\,m with $p = 16$, gives $15 \times 8 = 120$ tokens of
+8\,m.  Its geolocation error of a few metres
+(Section~\ref{sec:regimes}) is large against a 1\,m camera cell, so
+the crop is first co-registered to the vehicle data, by an explicit
+registration step or by a learned alignment module as in Gao et
+al.~\cite{gao2024complementing}.  After registration the satellite
+tokens align with the camera cells and pillars by the footprint rule,
+and their pixels are a reconstruction target like any image patch.
+
+\paragraph{Alignment.}
+A positive pair is a camera cell and an occupied pillar inside it.
+With $r = 3$ cells, the exclusion radius is 3\,m, and the 1,800 cells
+of the region supply ample negatives.
+
+\paragraph{Sequence layout.}
+Table~\ref{tab:seq_layout_b} gives the regime B block budgets.  The
+operating level for positional embeddings is level 21, whose cells
+(about 4.4\,m) suit lane-level context (Table~\ref{tab:s2_levels_2}).
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \begin{tabular}{lrl}
+    \hline
+    \textbf{Block} & \textbf{Budget} & \textbf{Basis} \\
+    \hline
+    $\mathbf{T}^{\text{map}}$ & 256 &
+      Base Map waypoints in the segment \\
+    $\mathbf{T}^{\text{poi}}$ & 64 &
+      one token per POI; usually mostly padding \\
+    $\mathbf{T}^{\text{sat}}$ & 128 &
+      $15 \times 8 = 120$ satellite patches, $+8$ padding \\
+    $\mathbf{T}^{\text{cam}}$ & 1{,}800 &
+      $60 \times 30$ BEV cells of 1\,m \\
+    $\mathbf{T}^{\text{lid}}$ & 8{,}192 &
+      4,096 occupied pillars $+$ 4,096 empty-cell queries \\
+    \hline
+    Total & 10{,}440 & \\
+    \hline
+  \end{tabular}
+  \caption{Regime B block budgets for a $60 \times 30$\,m drive
+    segment with 0.2\,m pillars and 1\,m camera cells.}
+  \label{tab:seq_layout_b}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{images/gfm_pretraining.png}
+  \caption{The two pre-training regimes, drawn schematically with
+    fewer cells than the text uses.
+    \emph{(Left)} Regime A: on a 1.2\,km tile, each 16\,m image patch
+    is paired with the airborne LiDAR cell beneath it; masked patches
+    and cells are reconstructed (pixels; height, height range, normal,
+    ground height), and patch and cell embeddings are aligned.
+    \emph{(Right)} Regime B: on a $60 \times 30$\,m drive segment,
+    camera features are lifted onto 1\,m ground cells, each covering
+    $5 \times 5$ LiDAR pillars of 0.2\,m; masked pillars and sampled
+    empty cells are reconstructed (occupancy, centroid, normal,
+    curvature), and camera cells are aligned with the pillars inside
+    them.  In both regimes the Base Map and POI context is visible
+    and never masked.}
+  \label{fig:pretraining_objectives}
+\end{figure}
+
+% ------------------------------------------------------------------
+\section{Supervised Fine-Tuning for Map Generation}
+\label{sec:sft-map-generation}
+% ------------------------------------------------------------------
+
+Pre-training with the objectives of Section~\ref{sec:pretraining_objectives}
+produces a backbone that encodes rich geometric and semantic
+priors about the physical world.  What it does not yet know
+is how to produce structured map output in the precise formats
+established in Section~\ref{sec:representations}.  Supervised
+fine-tuning (SFT) bridges this gap.
+
+% ------------------------------------------------------------------
+\subsection{The Canonical Output Representation}
+\label{sec:vocab}
+% ------------------------------------------------------------------
+
+A naive approach to SFT would train the model to generate
+map output directly in a specific format: OSM XML for Base
+Maps, OpenDRIVE XML for HD Maps.  This would tightly couple
+the model to those particular formats: a consumer requiring
+a different Base Map schema, a different HD map exchange
+standard, or a proprietary automotive map format would need
+a completely different model trained on completely different
+annotated data.  
+The principled solution is to introduce a
+\textbf{canonical intermediate representation} that decouples
+the GFM from any specific map format.  The model always
+generates output in this canonical form; format-specific
+conversion is handled by thin, deterministic serializers and
+deserializers that sit outside the model entirely:
+
+\begin{equation}
+  \underbrace{\text{annotated map data}}_{\text{any format}}
+  \;\xrightarrow{\text{deserializer}}\;
+  \underbrace{\mathcal{V}_{\text{geo}}}_{\text{canonical}}
+  \;\xrightarrow{\text{GFM (SFT)}}\;
+  \underbrace{\mathcal{V}_{\text{geo}}}_{\text{canonical}}
+  \;\xrightarrow{\text{serializer}}\;
+  \underbrace{\text{map output}}_{\text{any format}}
+  \label{eq:canonical_pipeline}
+\end{equation}
+
+This decoupling has three practical consequences.  First, a
+single trained model serves consumers requiring different
+output formats without retraining.  Second, SFT training data
+can be sourced from any annotated map format by writing the
+corresponding deserializer; the model never sees OSM XML
+or OpenDRIVE XML directly, only their canonical
+$\mathcal{V}_{\text{geo}}$ representations.  Third, adding
+support for a new output format requires only a new
+serializer, not a new model.  We define the canonical vocabulary as:
+
+\begin{equation}
+  \mathcal{V}_{\text{geo}} =
+    \mathcal{V}_{\text{coord}}
+    \cup \mathcal{V}_{\text{sem}}
+    \cup \mathcal{V}_{\text{struct}}
+  \label{eq:vocab}
+\end{equation}
+
+\begin{itemize}
+\item $\mathcal{V}_{\text{coord}}$: quantized coordinate
+  tokens, one per S2 cell ID at the operating resolution,
+  encoding the geodetic position of each geometric primitive.
+  Each coordinate token is followed by a sub-cell ENU offset
+  $\boldsymbol{\delta} \in \mathbb{R}^3$ encoded via
+  Equation~\eqref{eq:token_design}, recovering centimetre-level
+  precision within a computationally tractable vocabulary.
+  The offset is itself quantized, since a token stream cannot
+  carry a real number: we follow the 8-bit-per-axis convention
+  of PolyGen~\cite{nash2020polygen}, which reports it as a good
+  balance between fidelity and sequence length.  At $\ell = 20$
+  a cell edge is $8.79$ m, so $256$ bins give a bin width of
+  $3.4$ cm and a worst-case quantization error of $1.7$ cm.
+  This is why the bound of
+  Equation~\eqref{eq:precision_requirement} is not binding on
+  the serialized output: quantized continuous offsets reach
+  centimetre accuracy at a far coarser cell level than cell
+  identifiers alone could.
+
+\item $\mathcal{V}_{\text{sem}}$: semantic label tokens
+  encoding the category and attributes of each map feature,
+  independent of any format's specific tag vocabulary.  For
+  Base Maps: \texttt{HIGHWAY\_RESIDENTIAL},
+  \texttt{MAXSPEED\_30}, \texttt{BUILDING},
+  \texttt{LANDUSE\_FOREST}, and so on.  For HD Maps:
+  \texttt{LANE\_SOLID}, \texttt{LANE\_DASHED},
+  \texttt{SPEED\_50}, \texttt{STOP\_SIGN},
+  \texttt{CROSSWALK}.
+
+\item $\mathcal{V}_{\text{struct}}$: structural delimiter
+  tokens encoding the boundaries between geometric
+  primitives.  \texttt{[START\_WAY]} and \texttt{[END\_WAY]}
+  delimit road polylines and building polygons;
+  \texttt{[START\_NODE]} and \texttt{[END\_NODE]} delimit
+  point features; \texttt{[START\_LINE]} and
+  \texttt{[END\_LINE]} delimit lane boundary polylines;
+  \texttt{[START\_POLY]} and \texttt{[END\_POLY]} delimit
+  closed polygon features.
+\end{itemize}
+
+To make the bidirectional mapping concrete, consider a Base
+Map road segment.  In OSM format this is a \texttt{<way>}
+element with \texttt{highway}, \texttt{maxspeed}, and
+\texttt{lanes} tags and an ordered sequence of
+\texttt{<nd ref>} node references encoding the center-line
+waypoints.  The deserializer converts this to the canonical
+sequence:
+
+\begin{verbatim}
+[START_WAY] [HIGHWAY_RESIDENTIAL] [MAXSPEED_30] [LANES_2]
+  [cell:47e66fe1f49] [offset:( 1.19,  3.18,  0.02)]
+  [cell:47e66fe1f35] [offset:(-0.05,  0.29,  0.05)]
+  [cell:47e66fe18cd] [offset:(-1.29, -2.59,  0.09)]
+[END_WAY]
+\end{verbatim}
+
+\noindent The semantic tokens correspond one-to-one with the
+OSM tags; the coordinate tokens correspond to the geodetic
+waypoints of the center-line polyline encoded at the
+operating S2 level with ENU sub-cell offsets.  In this example
+the waypoints lie 8\,m apart along a road heading north-east from
+the Eiffel Tower, and each falls in a different level-20 cell
+(edge about 8.8\,m).  Each offset is measured from the centre of its
+own cell, so it stays within about 4.4\,m of zero horizontally, and
+is shown rounded from its quantized value.  The
+serializer performs the inverse mapping, reconstructing a
+valid OSM \texttt{<way>} element from the token sequence.
+Graph connectivity is recovered implicitly: two ways sharing
+a coordinate token at the same S2 cell encode an intersection,
+exactly as two OSM ways sharing a \texttt{<nd>} node
+reference encode a junction.
+
+For an HD Map lane boundary, the deserializer materialises
+the implicit parametric representation of
+Section~\ref{sec:representations} (evaluating the road
+center-line curve, applying lateral width offsets, and
+reading elevation from the elevation profile) to produce
+explicit 3D ENU waypoints, which are then encoded as:
+
+\begin{verbatim}
+[START_LINE] [LANE_SOLID] [SPEED_50]
+  [cell:47e66fe192b] [offset:(-1.87, -3.31, -0.02)]
+  [cell:47e66fe192b] [offset:( 1.67,  0.22, -0.02)]
+  [cell:47e66fe192d] [offset:(-1.22,  3.93,  0.02)]
+[END_LINE]
+\end{verbatim}
+
+\noindent Here the waypoints are 5\,m apart, closer than the cell
+size, so the first two share a cell and are told apart only by their
+offsets.  The serializer performs the inverse: given the
+explicit waypoint sequence, it fits a parametric curve and
+reconstructs the compact HD map representation in whichever
+exchange format the consumer requires.
+
+In both cases the semantic label token appears immediately
+after the structural delimiter, so the model predicts
+geometry \emph{conditioned on} the semantic type of the
+feature it is generating, which keeps the predicted tags and the
+predicted geometry consistent.  The
+representation is flexible in length: a long motorway uses
+many coordinate tokens; a short stop line uses two; a
+complex intersection polygon uses as many tokens as it has
+vertices.  The model is trained with teacher-forced
+next-token prediction and a standard cross-entropy objective, as
+in the autoregressive mesh generator
+PolyGen~\cite{nash2020polygen}.
+
+\paragraph{Canonical ordering.}
+
+A sequence model requires that each map admit exactly one
+serialization.  This is not automatic.  Liao et
+al.~\cite{liao2022maptr} identify the difficulty precisely:
+representing map elements as directed polylines and predicting
+their points in sequence incurs a \emph{definition ambiguity},
+because every element must then have an explicit start point and
+direction, and for closed shapes such as pedestrian crossings, or
+for lines such as the divider between opposing lanes, no
+reasonable definition exists.  The ambiguity is not marginal (a
+polyline with $N$ points admits two equivalent permutations and a
+closed polygon $2N$), and it is consequential: without a fixed
+convention the model is penalized for emitting a correct map in a
+non-matching order, and expends capacity learning an arbitrary
+convention rather than geography.  VectorMapNet, the
+autoregressive member of this family, is reported to be sensitive
+to the direction of its point
+sequences~\cite{liu2023vectormapnet}.
+
+The serializer must therefore impose a canonical order on
+features within a tile, on waypoints within a feature, and on the
+choice of starting vertex for closed polygons.  Which order to
+impose is an open question, and we set it out below alongside
+three further questions that the canonical form raises.
+
+\paragraph{Open questions in canonical serialization.}
+
+\begin{enumerate}
+\item \textbf{Choice of canonical order.}  Mesh generation sorts
+  lexicographically: PolyGen~\cite{nash2020polygen} orders
+  vertices from lowest to highest by the vertical axis, breaking
+  ties by the remaining axes, and orders faces by lowest vertex
+  index.  A geospatial model has an alternative its own
+  machinery supplies: ordering by Hilbert index over S2 cells
+  (Equation~\eqref{eq:hilbert_locality}) is equally canonical but
+  additionally locality-preserving, so features adjacent in the
+  sequence are adjacent on the ground.  A third option abandons
+  canonicalization: the permutation-equivalent modelling
+  of~\cite{liao2022maptr} represents an element as a point set
+  together with its group of equivalent permutations and
+  evaluates the loss over that group.  This suits a parallel
+  regressor but transfers poorly to an autoregressive decoder,
+  where it would require marginalizing over $2N$ orderings per
+  element.
+
+\item \textbf{Encoding of junctions.}  Connectivity is recovered
+  implicitly above, from two ways sharing a coordinate token.
+  Under quantization this demands that both ways' node
+  coordinates fall in the same cell \emph{and} the same offset
+  bin; a discrepancy of one bin ($3.4$ cm at $\ell = 20$)
+  silently deletes the junction.  For a road network, whose
+  primary property is connectivity, this places the most
+  important structure in the output at the mercy of two
+  independently quantized values agreeing exactly.  Candidate
+  remedies: snap node coordinates to a common quantized value
+  during serialization within a stated tolerance; introduce
+  explicit junction-reference tokens naming a previously emitted
+  node; or reconstruct the graph after decoding by clustering
+  endpoints.  The first retains the present design and shifts the
+  burden to the deserializer, the second makes connectivity
+  explicit at the cost of a referencing mechanism, and the third
+  removes it from the model altogether.
+
+\item \textbf{Features spanning tile boundaries.}  A motorway
+  crosses hundreds of tiles, but a tile's output covers only its
+  own extent, so such a feature is emitted as disconnected
+  fragments that must later be reassembled.  Neither the mesh
+  generation literature, which produces single objects, nor
+  online HD mapping, which produces ego-centric local maps,
+  addresses this.  Candidate approaches: emit clipped fragments
+  and stitch on shared boundary coordinates, which reduces to the
+  previous question at tile edges; emit an explicit continuation
+  token when a feature leaves the tile, so that a stitcher knows
+  which fragments to seek; or overlap adjacent tiles and
+  de-duplicate, trading redundant computation for simpler
+  merging.
+
+\item \textbf{Ill-formed sequences.}  Nothing in the vocabulary
+  prevents the model from emitting \texttt{[END\_WAY]} before
+  \texttt{[START\_WAY]}, a polygon with two vertices, or a
+  semantic token where a coordinate is expected.  Candidate
+  approaches: constrained decoding, masking illegal
+  continuations against a grammar, which guarantees
+  well-formedness at the cost of implementing the grammar;
+  repair in the serializer, which is simpler but silently alters
+  the model's output; or treating well-formedness as learned,
+  which is what an unconstrained formulation implies and for
+  which there is at present no evidence at this scale.
+\end{enumerate}
+
+These four questions are stated rather than settled.  Each admits
+several defensible answers, the published evidence does not
+distinguish between them for geospatial data at tile scale, and
+the choice is consequential enough that it should be made
+deliberately and reported rather than inherited by default.
+
+% ------------------------------------------------------------------
+\subsection{Base Map SFT}
+\label{sec:basemap_sft}
+% ------------------------------------------------------------------
+
+\paragraph{Task definition.}
+
+Base Map SFT trains the model to generate canonical
+$\mathcal{V}_{\text{geo}}$ token sequences encoding road
+network topology, building footprints, and land use
+annotations from overhead imagery, optionally conditioned
+on an existing Base Map.  The input is a regime A tile
+(Section~\ref{sec:regime_a}) of imagery $\mathcal{I}_{2D}$ (with Base Map
+conditioning context $\mathbf{T}^{\text{map}}$ prepended
+when available), and the target output is the
+$\mathcal{V}_{\text{geo}}$ serialization of the ground-truth
+Base Map content for the same tile.
+
+\paragraph{SFT data construction.}
+
+A critical practical advantage of Base Map SFT is the
+abundance of freely available training data.  The global
+OSM database provides annotated Base Map content for
+virtually every inhabited region of the Earth, and satellite
+imagery archives provide the corresponding sensor
+observations.  Constructing SFT pairs is therefore a data
+engineering task rather than an annotation task: for each
+level-13 S2 tile, retrieve the corresponding satellite
+imagery crop and the corresponding OSM data, apply the
+deserializer to convert the OSM content to a
+$\mathcal{V}_{\text{geo}}$ token sequence, and store the
+(imagery, token sequence) pair as a training example.  The
+global coverage and open license of OSM means this process
+can be applied at planetary scale without any manual
+annotation effort beyond what the OSM community has already
+contributed.
+
+When a prior Base Map is available as conditioning context
+(Type~3 in Table~\ref{tab:gfm_types}), the target
+token sequence encodes only the \emph{differences} between
+the prior Base Map and the current ground truth (new
+roads, modified building footprints, updated land use
+boundaries) rather than the full tile content.  This
+delta encoding reduces target sequence length substantially,
+since most map elements are unchanged between observations,
+and focuses the model's learning on the detection and
+characterisation of geographic change.
+
+\paragraph{SFT loss.}
+
+\begin{equation}
+  \mathcal{L}_{\text{base}} =
+    -\sum_{t=1}^{T}
+    \log P_\theta\!\left(
+      y_t \mid y_{<t},\;
+      \mathbf{T}^{\text{geo}}
+    \right)
+  \label{eq:basemap_sft_loss}
+\end{equation}
+
+where $y_1, \ldots, y_T$ is the target $\mathcal{V}_{\text{geo}}$
+token sequence and $\mathbf{T}^{\text{geo}}$ is the fused
+embedding produced by the pre-trained backbone from the
+imagery input.  The backbone is initialised from
+the pre-trained weights and fine-tuned at a lower learning
+rate, preserving the geometric priors acquired during
+pre-training while adapting the output distribution to the
+canonical map representation.
+
+% ------------------------------------------------------------------
+\subsection{HD Map SFT}
+\label{sec:hdmap_sft}
+% ------------------------------------------------------------------
+
+\paragraph{Task definition.}
+
+HD Map SFT trains the model to generate canonical
+$\mathcal{V}_{\text{geo}}$ token sequences encoding
+centimetre-accurate lane boundaries, road markings, traffic
+signs, and regulatory attributes from ground LiDAR and vehicle
+cameras, with satellite imagery as optional context, optionally
+conditioned on a Base Map.  The input is a regime B drive segment
+(Section~\ref{sec:regime_b}) with its LiDAR, camera and satellite
+tokens (and Base Map conditioning $\mathbf{T}^{\text{map}}$
+prepended when available), and the target is the
+$\mathcal{V}_{\text{geo}}$ serialization of the ground-truth HD map
+content of the segment.
+
+\paragraph{SFT data construction.}
+
+HD Map SFT faces a fundamentally different data availability
+situation from Base Map SFT.  As Section~\ref{sec:regimes}
+described, HD maps are made by collecting accurate measurements
+along the roads and annotating them by hand, so they are limited
+in geographic coverage~\cite{cho2025siomapper}.
+
+Several open-access datasets provide HD map annotations at
+limited geographic scale~\cite{caesar2020nuscenes,
+nuplan2023}.  The deserializer converts these annotations
+from their native exchange format to $\mathcal{V}_{\text{geo}}$
+token sequences, producing (imagery + LiDAR, token sequence)
+training pairs in the same canonical form used for Base Map
+SFT.  The model is therefore format-agnostic with respect
+to the source of HD map annotations: training data from
+different annotation campaigns in different exchange formats
+can be mixed freely, as long as each source's deserializer
+is implemented.
+
+Because annotated HD map data is geographically sparse,
+Base Map conditioning is particularly valuable here.  The
+model need not simultaneously infer road topology and
+lane-level detail from raw sensor observations; the Base Map
+provides the former and the model concentrates on the latter.
+This division of labour enables generalisation to unseen
+geographies that have Base Map coverage but no HD map
+annotations.
+
+\paragraph{SFT loss.}
+
+\begin{equation}
+  \mathcal{L}_{\text{hd}} =
+    -\sum_{t=1}^{T}
+    \log P_\theta\!\left(
+      y_t \mid y_{<t},\;
+      \mathbf{T}^{\text{geo}}
+    \right)
+  \label{eq:hdmap_sft_loss}
+\end{equation}
+
+where $y_1, \ldots, y_T$ now encodes the lane-level HD map
+content of the tile in $\mathcal{V}_{\text{geo}}$ form.  The
+backbone processes both imagery and LiDAR tokens through the
+full bidirectional cross-attention fusion of
+Section~\ref{sec:fusion}, producing a $\mathbf{T}^{\text{geo}}$
+that carries both visual texture and centimetre-accurate 3D
+geometry.
+
+% ------------------------------------------------------------------
+\section{Training Curriculum}
+\label{sec:curriculum}
+% ------------------------------------------------------------------
+
+The full curriculum trains the one shared backbone of
+Section~\ref{sec:shared_backbone} in four phases.
+
+\paragraph{Phase 1A: regime A pre-training.}
+The backbone is pre-trained on regime A tiles with the objective of
+Equation~\eqref{eq:total_loss}.  Overhead imagery is plentiful
+everywhere, so this phase can cover many geographies; most tiles are
+imagery-only, and the tiles with airborne LiDAR add the geometric
+targets of Equation~\eqref{eq:loss_regime_a}.  No map annotation is
+used beyond the Base Map and POI context, which is never a target.
+
+\paragraph{Phase 1B: regime B pre-training.}
+Pre-training continues on regime B drive segments, with the regime B
+tokenizers, cell table and LiDAR decoder added and the shared layers
+carried over from Phase~1A.  The backbone already relates imagery to
+coarse geometry; this phase adds the fine geometry of ground LiDAR
+and the lifted camera features.  Regime A batches continue to be
+mixed in at a lower rate, the standard remedy against forgetting
+what was learned earlier (Section~\ref{sec:forgetting}).
+
+\paragraph{Phase 2a: Base Map SFT.}
+The pre-trained backbone is fine-tuned on regime A tiles paired with
+$\mathcal{V}_{\text{geo}}$ token sequences derived from OSM, using
+the loss of Equation~\eqref{eq:basemap_sft_loss}.  Only the
+autoregressive output decoder is trained from scratch; the backbone
+is fine-tuned at a lower learning rate.  The global availability of
+OSM data means this phase can be run at large scale.
+
+\paragraph{Phase 2b: HD Map SFT.}
+The backbone is fine-tuned on regime B segments paired with token
+sequences derived from annotated HD map datasets, using the loss of
+Equation~\eqref{eq:hdmap_sft_loss}, with Base Map conditioning where
+available.  HD map annotations are scarce, so this phase is small,
+and it relies on the priors of both pre-training phases to
+generalize beyond the surveyed roads.
+
+The phases follow the pattern established in earlier chapters of
+this book: broad self-supervised pre-training on raw data, followed
+by fine-tuning on structured annotations, with the pre-trained
+representations making fine-tuning on limited annotated data
+effective.
+
+% ------------------------------------------------------------------
+\section{Architecture Summary and Open Datasets}
+\label{sec:architecture_summary}
+% ------------------------------------------------------------------
+
+We now assemble all components into the complete
+\textbf{Geo-spatial Foundational Model (GFM)} and survey the
+open-access datasets available to train it.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{images/gfm_architecture.png}
+  \caption{Complete GFM architecture.  Each regime has its own
+    sensor tokenizers: overhead imagery and airborne LiDAR cells for
+    regime A; satellite context, vehicle cameras lifted to ground
+    cells, and ground LiDAR pillars for regime B.  Every token
+    receives an S2 positional embedding.  Base Map and POI tokens
+    are prepended and never masked; sensor tokens are partially
+    masked during pre-training.  A shared Transformer with
+    footprint-masked cross-attention produces the fused embedding
+    $\mathbf{T}^{\text{geo}}$.  During pre-training, regime-specific
+    decoders reconstruct the masked tokens and an alignment loss
+    ties the streams together.  After fine-tuning, an autoregressive
+    decoder generates $\mathcal{V}_{\text{geo}}$ token sequences,
+    which a format-specific serializer converts to OSM, OpenDRIVE,
+    or any other map exchange format.}
+  \label{fig:gfm_architecture}
+\end{figure}
+
+% ------------------------------------------------------------------
+\subsection{Architecture Summary}
+% ------------------------------------------------------------------
+
+The GFM developed across Chapters~\ref{ch:geospatial_fm}
+and~\ref{ch:gfm_training} has five principal components, which
+together address the four challenges set out in the introduction to
+Chapter~\ref{ch:geospatial_fm}.
+
+\textbf{Geodetic grounding}
+(Sections~\ref{sec:geodetic}--\ref{sec:sensor_georef}).
+All sensor inputs are georeferenced to the WGS~84 spheroid
+via the ECEF transformation (Equations~\ref{eq:prime_vertical}
+and~\ref{eq:ecef}) and converted to a local ENU frame for
+processing (Equation~\ref{eq:enu_transform}).  This three-frame
+strategy keeps map-projection distortions, date-line seams, and pole
+singularities out of the model's input.
+
+\textbf{Universal spatial tokenization}
+(Sections~\ref{sec:tokenization_spatial}--\ref{sec:tokenization}).
+The S2 geometry system projects the sphere onto a cube,
+subdivides it into approximately equal-area cells at resolutions
+from a whole cube face ($\ell=0$) to about a centimetre
+($\ell=30$), and linearizes the result with the Hilbert curve
+(Equation~\ref{eq:hilbert_locality}).  Every spatially grounded data
+element (image patch, LiDAR cell or pillar, lifted camera cell,
+Base Map waypoint, POI location) is tokenized with the universal form
+of Equation~\eqref{eq:universal_token}, placing all modalities in a
+shared $\mathbb{R}^h$ embedding space with a common S2-based
+positional embedding.
+
+\textbf{Compositional multi-modal fusion}
+(Sections~\ref{sec:fusion}--\ref{sec:compositional_gfm}).
+Conditioning context tokens (Base Map, POI) are prepended to the
+input sequence and are never masked.  Sensor tokens are fused
+through bidirectional cross-attention
+(Equations~\ref{eq:img2lid_attn} and~\ref{eq:lid2img_attn}) with a
+geometric mask that restricts attention to token pairs on the same
+ground, given by footprint overlap
+(Equation~\ref{eq:footprint_rule}).  Vehicle cameras enter through
+lifting to the ground grid (Equation~\ref{eq:bev_lifting}).
+
+\textbf{Self-supervised pre-training in two regimes}
+(Sections~\ref{sec:pretraining_objectives}--\ref{sec:regime_b}).
+One backbone is pre-trained with a single masked objective under
+Dirichlet modality sampling plus token-level contrastive alignment.
+Regime A teaches it how overhead imagery relates to terrain and
+building heights; regime B teaches it the fine geometry of roads
+from ground LiDAR and vehicle cameras.
+
+\textbf{Canonical output and supervised fine-tuning}
+(Sections~\ref{sec:sft-map-generation}--\ref{sec:curriculum}).
+The geo-spatial vocabulary $\mathcal{V}_{\text{geo}}$ decouples the
+model from any specific map exchange format.  Deserializers convert
+annotated map data to $\mathcal{V}_{\text{geo}}$ training targets;
+the autoregressive decoder is fine-tuned separately for Base Map
+generation (Phase~2a) and HD Map generation (Phase~2b); and
+serializers convert the generated sequences to the required delivery
+format.
+
+% ------------------------------------------------------------------
+\subsection{Open-Access Datasets}
+\label{sec:datasets}
+% ------------------------------------------------------------------
+
+The following open-access archives provide the raw material for each
+phase of the curriculum.
+
+\paragraph{Regime A: overhead imagery.}
+The \textbf{Sentinel-2} constellation~\cite{drusch2012sentinel},
+operated by the European Space Agency for the Copernicus programme,
+provides global multispectral imagery in 13 bands, the finest at
+10\,m, with a 5-day revisit, freely accessible through the Copernicus
+Data Space Ecosystem.  The \textbf{Landsat}
+archive~\cite{wulder2022landsat}, maintained jointly by NASA and the
+USGS, extends back to 1972, at about 80\,m for the first
+sensors~\cite{usgs2026landsat1} and 15--30\,m for later ones,
+providing a 50-year record that is valuable for change detection.
+\textbf{OpenAerialMap}~\cite{openaerialmap2015} aggregates
+open-licensed aerial and satellite imagery at sub-metre resolution for
+areas of particular interest.
+
+\paragraph{Regime A: airborne LiDAR.}
+The \textbf{USGS 3D Elevation Program (3DEP)} collects airborne LiDAR
+for the United States to defined quality levels; QL2, for example,
+requires at least 2 points per square metre and supports 1\,m
+elevation models~\cite{usgs2026ql}.  By the end of fiscal year 2025,
+baseline data was available or in progress for 99\% of the
+country~\cite{usgs3dep}.  \textbf{OpenTopography} provides online
+access to high-resolution topography from LiDAR, radar and
+photogrammetry, and its NSF-funded datasets are free and
+open~\cite{opentopography2026}.
+
+\paragraph{Conditioning context and Base Map SFT.}
+The global \textbf{OpenStreetMap} database~\cite{haklay2008openstreetmap}
+provides Base Map context for virtually every inhabited region of the
+Earth under the Open Database License, and the same database supplies
+the targets for Base Map fine-tuning through the OSM deserializer.
+Open POI databases, including the Overture Maps Foundation's Places
+dataset and the OpenStreetMap POI layer, provide POI context.  The
+\textbf{SpaceNet} datasets~\cite{van2018spacenet} pair sub-metre
+commercial satellite imagery with manually verified building
+footprint and road network annotations over major cities, offering
+higher-quality fine-tuning data for urban areas.
+
+\paragraph{Regime B and HD Map SFT.}
+The \textbf{nuScenes} dataset~\cite{caesar2020nuscenes} carries the
+full sensor suite of a self-driving car (6 cameras, 5 radars and 1
+LiDAR), and its map annotations are the standard benchmark for online
+HD map construction~\cite{li2022hdmapnet,liao2022maptr}.  The
+\textbf{nuPlan} dataset~\cite{nuplan2023} adds a larger collection of
+driving data with HD maps.  The \textbf{KITTI}
+dataset~\cite{geiger2012kitti} provides LiDAR scans and camera images
+from a test vehicle but no HD map annotations, so it serves regime B
+pre-training rather than fine-tuning.  Each annotated dataset needs
+its own deserializer to produce $\mathcal{V}_{\text{geo}}$ targets.
+
+% ------------------------------------------------------------------
+\subsection{The GFM as an Open Research Opportunity}
+\label{sec:research_opportunity}
+% ------------------------------------------------------------------
+
+A natural question is whether the GFM described in these two chapters
+has already been realised in a published system.  The answer is: not
+yet, at least not in the full form described here.
+
+Several published models address parts of the problem.  Models
+pre-trained on satellite imagery with masked autoencoding, such as
+Prithvi~\cite{jakubik2023prithvi} and SatMAE~\cite{cong2022satmae},
+show that self-supervised pre-training on satellite data produces
+transferable representations for remote sensing tasks.  Contrastive
+alignment of satellite imagery with text
+captions~\cite{liu2024remoteclip} enables zero-shot scene
+classification.  On the driving side, HD map elements have been
+predicted online from vehicle cameras and LiDAR for the local region
+around the vehicle~\cite{li2022hdmapnet,liao2022maptr}, and satellite
+imagery has been added as a complementary
+input~\cite{gao2024complementing}.
+
+However, none of these models combines all of the following:
+
+\begin{itemize}
+  \item \textbf{Geodetic grounding}: working natively in WGS~84 ECEF
+    and ENU coordinate frames, without map-projection distortions or
+    date-line seams.
+  \item \textbf{Universal S2-based tokenization}: one token form for
+    all modalities (imagery, LiDAR, lifted camera features, Base Map,
+    POI), grounded in the S2 hierarchy and Hilbert ordering.
+  \item \textbf{Compositional multi-modal architecture}: a
+    conditioning context and sensor observation distinction that
+    accommodates any combination of available modalities.
+  \item \textbf{Canonical output representation}: a format-neutral
+    $\mathcal{V}_{\text{geo}}$ vocabulary that decouples the model
+    from any map exchange standard, enabling both Base Map and HD Map
+    generation from one backbone.
+  \item \textbf{Two-regime curriculum}: one backbone pre-trained on
+    overhead data and then on drive data, followed by separate Base
+    Map and HD Map fine-tuning on openly available annotations.
+\end{itemize}
+
+The datasets of Section~\ref{sec:datasets} provide the raw material
+to realise it.  For a reader interested in this direction, the most
+tractable entry points are a scaled-down regime A experiment over a
+single metropolitan area with both overhead imagery and 3DEP LiDAR,
+followed by Base Map fine-tuning on the corresponding OSM data; and a
+regime B experiment on nuScenes, followed by HD Map fine-tuning on its
+map annotations.
